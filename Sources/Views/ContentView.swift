@@ -262,7 +262,8 @@ struct ContentView: View {
         }
         if receiptTotal.isEmpty {
             let nsText = text as NSString
-            let regex = try? NSRegularExpression(pattern: "\$?([0-9]+\.[0-9]{2})")
+            let pattern = "\\$?([0-9]+\\.[0-9]{2})"
+            let regex = try? NSRegularExpression(pattern: pattern)
             let matches = regex?.matches(in: text, range: NSRange(location: 0, length: nsText.length)) ?? []
             let amounts = matches.compactMap { match -> Double? in
                 guard match.numberOfRanges > 1 else { return nil }
