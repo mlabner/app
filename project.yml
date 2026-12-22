@@ -9,11 +9,19 @@ targets:
     platform: iOS
     sources:
       - Sources
+    info:
+      path: Sources/App/Info.plist
+      properties:
+        CFBundleDisplayName: Esthetics Admin
+        NSCameraUsageDescription: Capture photos of supply and equipment receipts for tax logs.
+        NSPhotoLibraryUsageDescription: Select receipt photos to attach to tax logs.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.EstheticsAdmin
-        INFOPLIST_KEY_CFBundleDisplayName: Esthetics Admin
-        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGNING_IDENTITY: ""
