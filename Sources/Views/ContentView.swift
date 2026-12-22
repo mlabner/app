@@ -71,7 +71,7 @@ struct ContentView: View {
                 tax: $receiptTax,
                 category: $receiptCategory,
                 noTax: $noTax,
-                capturedPhoto: capturedPhoto,
+                capturedPhoto: $capturedPhoto,
                 selectedPhotoItem: $selectedPhotoItem,
                 showCamera: $showCamera,
                 isOCRRunning: isOCRRunning,
@@ -431,7 +431,7 @@ private struct ReceiptsTab: View {
     @Binding var tax: String
     @Binding var category: String
     @Binding var noTax: Bool
-    let capturedPhoto: UIImage?
+    @Binding var capturedPhoto: UIImage?
     @Binding var selectedPhotoItem: PhotosPickerItem?
     @Binding var showCamera: Bool
     let isOCRRunning: Bool
