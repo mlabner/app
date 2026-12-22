@@ -13,6 +13,34 @@ struct BookingItem: Identifiable, Decodable {
     let priceCents: Int?
 
     var id: String { uid }
+
+    enum CodingKeys: String, CodingKey {
+        case uid, title, clientName, startTime, priceCents
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        uid = try c.decode(String.self, forKey: .uid)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Appointment"
+        clientName = try c.decodeIfPresent(String.self, forKey: .clientName)
+        priceCents = try c.decodeIfPresent(Int.self, forKey: .priceCents)
+
+        let rawDate = try c.decode(String.self, forKey: .startTime)
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+
+        if let parsed = isoFrac.date(from: rawDate) ?? isoPlain.date(from: rawDate) {
+            startTime = parsed
+        } else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .startTime,
+                in: c,
+                debugDescription: "Invalid ISO8601 date: \(rawDate)"
+            )
+        }
+    }
 }
 
 struct ReceiptLogEntry: Identifiable, Codable, Equatable {
@@ -159,9 +187,7 @@ struct ContentView: View {
                 return
             }
 
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let decoded = try decoder.decode(BookingsResponse.self, from: data)
+            let decoded = try JSONDecoder().decode(BookingsResponse.self, from: data)
             applyNoShowWindowSelection(decoded.bookings)
             statusMessage = "Loaded \(decoded.bookings.count) bookings"
         } catch {
