@@ -103,7 +103,6 @@ struct ContentView: View {
                 if let data = try? await newItem.loadTransferable(type: Data.self),
                    let image = UIImage(data: data) {
                     capturedPhoto = image
-                    await runOCR(on: image)
                 }
             }
         }
@@ -158,7 +157,6 @@ struct ContentView: View {
         let now = Date()
         let cal = Calendar.current
 
-        // Find today's bookings where startTime is 15 to 30 minutes ago
         let candidates = items
             .filter { cal.isDateInToday($0.startTime) }
             .compactMap { item -> (BookingItem, TimeInterval)? in
@@ -256,12 +254,21 @@ struct ContentView: View {
             try? handler.perform([request])
         }
 
-        let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let lines = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         if receiptVendor.isEmpty, let first = lines.first {
             receiptVendor = String(first.prefix(40))
         }
         if receiptTotal.isEmpty {
-            let amounts = text.matches(of: /\$?(\d+\.\d{2})/).compactMap { Double($0.1) }
+            let nsText = text as NSString
+            let regex = try? NSRegularExpression(pattern: "\$?([0-9]+\.[0-9]{2})")
+            let matches = regex?.matches(in: text, range: NSRange(location: 0, length: nsText.length)) ?? []
+            let amounts = matches.compactMap { match -> Double? in
+                guard match.numberOfRanges > 1 else { return nil }
+                let str = nsText.substring(with: match.range(at: 1))
+                return Double(str)
+            }
             if let maxAmt = amounts.max() {
                 receiptTotal = String(format: "%.2f", maxAmt)
             }
@@ -437,7 +444,6 @@ private struct ReceiptsTab: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Photo capture + OCR
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Receipt Capture")
                             .font(.headline)
@@ -489,7 +495,6 @@ private struct ReceiptsTab: View {
                     .padding()
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
 
-                    // Form fields
                     VStack(alignment: .leading, spacing: 12) {
                         TextField("Vendor", text: $vendor)
                             .textFieldStyle(.roundedBorder)
@@ -529,7 +534,6 @@ private struct ReceiptsTab: View {
                     .padding()
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
 
-                    // Logged receipts history directly below button
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Logged Receipts (\(logs.count))")
                             .font(.headline)
