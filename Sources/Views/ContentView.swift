@@ -2,6 +2,8 @@ import SwiftUI
 import Security
 import PhotosUI
 import Vision
+import UniformTypeIdentifiers
+import UIKit
 
 struct BookingItem: Identifiable, Decodable {
     let uid: String
@@ -13,17 +15,23 @@ struct BookingItem: Identifiable, Decodable {
     var id: String { uid }
 }
 
-struct ReceiptLogEntry: Identifiable, Codable {
+struct ReceiptLogEntry: Identifiable, Codable, Equatable {
     let id: UUID
+    var serverId: String?
     let timestamp: Date
-    let vendor: String
-    let total: String
-    let taxPaid: String
-    let category: String
-    let needsUseTaxReview: Bool
+    var vendor: String
+    var total: String
+    var taxPaid: String
+    var category: String
+    var needsUseTaxReview: Bool
     let hasPhoto: Bool
-    let httpStatus: Int
-    let serverResponse: String
+    var httpStatus: Int
+    var serverResponse: String
+}
+
+private struct ReceiptSaveResponse: Decodable {
+    let ok: Bool?
+    let id: String?
 }
 
 struct ContentView: View {
@@ -50,6 +58,9 @@ struct ContentView: View {
     @State private var isOCRRunning = false
     @State private var isSavingReceipt = false
     @State private var receiptLogs: [ReceiptLogEntry] = ReceiptLogStore.load()
+
+    // Ops / website index.html uploader state
+    @State private var isUploadingIndex = false
 
     var body: some View {
         TabView {
@@ -79,7 +90,9 @@ struct ContentView: View {
                 statusMessage: statusMessage,
                 logs: receiptLogs,
                 onSaveReceipt: { Task { await saveReceipt() } },
-                onClearPhoto: { capturedPhoto = nil }
+                onClearPhoto: { capturedPhoto = nil },
+                onUpdateLog: { updated in Task { await updateReceiptLog(updated) } },
+                onDeleteLog: { entry in Task { await deleteReceiptLog(entry) } }
             )
             .tabItem { Label("Receipts", systemImage: "doc.text.viewfinder") }
 
@@ -87,12 +100,16 @@ struct ContentView: View {
                 workerBaseURL: $workerBaseURL,
                 tokenInput: $tokenInput,
                 statusMessage: statusMessage,
+                isUploadingIndex: isUploadingIndex,
                 onSaveToken: {
                     KeychainStore.save(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines))
                     tokenInput = ""
+                    dismissKeyboard()
                     statusMessage = "Saved Worker token to Keychain"
                 },
-                onDeploy: { Task { await triggerDeploy() } }
+                onUploadIndexHTML: { fileURL in
+                    Task { await uploadIndexHTML(from: fileURL) }
+                }
             )
             .tabItem { Label("Ops", systemImage: "gearshape") }
         }
@@ -182,16 +199,18 @@ struct ContentView: View {
     }
 
     private func chargeNoShow() async {
+        dismissKeyboard()
         guard !selectedBookingUID.isEmpty else {
             statusMessage = "Select or enter a booking UID first"
             return
         }
         isChargingNoShow = true
         defer { isChargingNoShow = false }
-        await callWorker(path: "/admin/no-show", body: ["bookingUid": selectedBookingUID])
+        await callWorker(path: "/admin/no-show", method: "POST", body: ["bookingUid": selectedBookingUID])
     }
 
     private func saveReceipt() async {
+        dismissKeyboard()
         isSavingReceipt = true
         defer { isSavingReceipt = false }
 
@@ -208,9 +227,18 @@ struct ContentView: View {
             payload["photoMimeType"] = "image/jpeg"
         }
 
-        let result = await callWorker(path: "/admin/receipts", body: payload)
+        let result = await callWorker(path: "/admin/receipts", method: "POST", body: payload)
+        let serverId: String? = {
+            guard let data = result.body.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(ReceiptSaveResponse.self, from: data) else {
+                return nil
+            }
+            return decoded.id
+        }()
+
         let entry = ReceiptLogEntry(
             id: UUID(),
+            serverId: serverId,
             timestamp: Date(),
             vendor: receiptVendor.isEmpty ? "Unknown Vendor" : receiptVendor,
             total: receiptTotal.isEmpty ? "0.00" : receiptTotal,
@@ -234,8 +262,71 @@ struct ContentView: View {
         }
     }
 
-    private func triggerDeploy() async {
-        await callWorker(path: "/admin/deploy", body: ["branch": "main"])
+    private func updateReceiptLog(_ updated: ReceiptLogEntry) async {
+        dismissKeyboard()
+        var patched = updated
+        if let serverId = updated.serverId, !serverId.isEmpty {
+            let payload: [String: Any] = [
+                "vendor": updated.vendor,
+                "total": updated.total,
+                "taxPaid": updated.taxPaid,
+                "category": updated.category,
+                "needsUseTaxReview": updated.needsUseTaxReview
+            ]
+            let result = await callWorker(
+                path: "/admin/receipts/\(serverId)",
+                method: "PATCH",
+                body: payload
+            )
+            patched.httpStatus = result.status
+            patched.serverResponse = result.body
+        }
+
+        if let idx = receiptLogs.firstIndex(where: { $0.id == updated.id }) {
+            receiptLogs[idx] = patched
+            ReceiptLogStore.save(receiptLogs)
+        }
+    }
+
+    private func deleteReceiptLog(_ entry: ReceiptLogEntry) async {
+        if let serverId = entry.serverId, !serverId.isEmpty {
+            _ = await callWorker(
+                path: "/admin/receipts/\(serverId)",
+                method: "DELETE",
+                body: nil
+            )
+        }
+        receiptLogs.removeAll { $0.id == entry.id }
+        ReceiptLogStore.save(receiptLogs)
+        statusMessage = "Deleted receipt log"
+    }
+
+    private func uploadIndexHTML(from fileURL: URL) async {
+        dismissKeyboard()
+        isUploadingIndex = true
+        defer { isUploadingIndex = false }
+
+        let didAccess = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { fileURL.stopAccessingSecurityScopedResource() }
+        }
+
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let base64 = data.base64EncodedString()
+            await callWorker(
+                path: "/admin/website/index",
+                method: "POST",
+                body: [
+                    "path": "index.html",
+                    "branch": "main",
+                    "contentBase64": base64,
+                    "message": "Update index.html via iOS app"
+                ]
+            )
+        } catch {
+            statusMessage = "Failed to read file: \(error.localizedDescription)"
+        }
     }
 
     private func runOCR(on image: UIImage) async {
@@ -284,7 +375,7 @@ struct ContentView: View {
     }
 
     @discardableResult
-    private func callWorker(path: String, body: [String: Any]) async -> (status: Int, body: String) {
+    private func callWorker(path: String, method: String, body: [String: Any]?) async -> (status: Int, body: String) {
         guard let token = KeychainStore.load(), !token.isEmpty else {
             let msg = "Paste Worker token in Ops tab first"
             statusMessage = msg
@@ -296,10 +387,12 @@ struct ContentView: View {
             return (0, msg)
         }
         var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpMethod = method
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
 
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -313,6 +406,10 @@ struct ContentView: View {
             return (0, msg)
         }
     }
+}
+
+private func dismissKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }
 
 private struct BookingsResponse: Decodable {
@@ -420,9 +517,14 @@ private struct BookingsTab: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Bookings")
         }
     }
+}
+
+private enum ReceiptField: Hashable {
+    case vendor, total, tax
 }
 
 private struct ReceiptsTab: View {
@@ -440,6 +542,11 @@ private struct ReceiptsTab: View {
     let logs: [ReceiptLogEntry]
     let onSaveReceipt: () -> Void
     let onClearPhoto: () -> Void
+    let onUpdateLog: (ReceiptLogEntry) -> Void
+    let onDeleteLog: (ReceiptLogEntry) -> Void
+
+    @FocusState private var focusedField: ReceiptField?
+    @State private var editingEntry: ReceiptLogEntry?
 
     var body: some View {
         NavigationStack {
@@ -451,6 +558,7 @@ private struct ReceiptsTab: View {
 
                         HStack(spacing: 12) {
                             Button {
+                                focusedField = nil
                                 showCamera = true
                             } label: {
                                 Label("Take Photo", systemImage: "camera.fill")
@@ -499,12 +607,15 @@ private struct ReceiptsTab: View {
                     VStack(alignment: .leading, spacing: 12) {
                         TextField("Vendor", text: $vendor)
                             .textFieldStyle(.roundedBorder)
+                            .focused($focusedField, equals: .vendor)
                         TextField("Total (USD)", text: $total)
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.decimalPad)
+                            .focused($focusedField, equals: .total)
                         TextField("Tax Paid (USD)", text: $tax)
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.decimalPad)
+                            .focused($focusedField, equals: .tax)
 
                         Picker("Category", selection: $category) {
                             Text("Supplies").tag("supplies")
@@ -516,7 +627,11 @@ private struct ReceiptsTab: View {
 
                         Toggle("No sales tax charged (WA use-tax check)", isOn: $noTax)
 
-                        Button(action: onSaveReceipt) {
+                        Button {
+                            focusedField = nil
+                            dismissKeyboard()
+                            onSaveReceipt()
+                        } label: {
                             HStack {
                                 if isSavingReceipt { ProgressView().tint(.white) }
                                 Text("Log Receipt")
@@ -548,7 +663,7 @@ private struct ReceiptsTab: View {
                                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
                         } else {
                             ForEach(logs) { entry in
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 6) {
                                     HStack {
                                         Text(entry.vendor)
                                             .font(.body.weight(.semibold))
@@ -559,9 +674,27 @@ private struct ReceiptsTab: View {
                                     Text("\(entry.category.capitalized) • Tax $\(entry.taxPaid)\(entry.needsUseTaxReview ? " • WA Use-Tax Review" : "")\(entry.hasPhoto ? " • Photo" : "")")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
-                                    Text("\(entry.timestamp.formatted(date: .abbreviated, time: .shortened)) • HTTP \(entry.httpStatus)")
-                                        .font(.caption2)
-                                        .foregroundStyle(entry.httpStatus == 200 || entry.httpStatus == 201 ? .green : .orange)
+                                    HStack {
+                                        Text("\(entry.timestamp.formatted(date: .abbreviated, time: .shortened)) • HTTP \(entry.httpStatus)")
+                                            .font(.caption2)
+                                            .foregroundStyle(entry.httpStatus == 200 || entry.httpStatus == 201 ? .green : .orange)
+                                        Spacer()
+                                        Button {
+                                            editingEntry = entry
+                                        } label: {
+                                            Label("Edit", systemImage: "pencil")
+                                                .font(.caption.weight(.medium))
+                                        }
+                                        .buttonStyle(.bordered)
+
+                                        Button(role: .destructive) {
+                                            onDeleteLog(entry)
+                                        } label: {
+                                            Label("Delete", systemImage: "trash")
+                                                .font(.caption.weight(.medium))
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
                                 }
                                 .padding()
                                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
@@ -572,9 +705,58 @@ private struct ReceiptsTab: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .scrollDismissesKeyboard(.interactively)
+            .onTapGesture {
+                focusedField = nil
+            }
             .navigationTitle("Receipts")
             .sheet(isPresented: $showCamera) {
                 CameraPickerView(image: $capturedPhoto)
+            }
+            .sheet(item: $editingEntry) { entry in
+                ReceiptEditSheet(entry: entry) { updated in
+                    onUpdateLog(updated)
+                }
+            }
+        }
+    }
+}
+
+private struct ReceiptEditSheet: View {
+    @State var entry: ReceiptLogEntry
+    let onSave: (ReceiptLogEntry) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Receipt Details") {
+                    TextField("Vendor", text: $entry.vendor)
+                    TextField("Total (USD)", text: $entry.total)
+                        .keyboardType(.decimalPad)
+                    TextField("Tax Paid (USD)", text: $entry.taxPaid)
+                        .keyboardType(.decimalPad)
+                    Picker("Category", selection: $entry.category) {
+                        Text("Supplies").tag("supplies")
+                        Text("Equipment").tag("equipment")
+                        Text("Retail").tag("retail")
+                        Text("Overhead").tag("overhead")
+                    }
+                    Toggle("No sales tax charged (WA use-tax check)", isOn: $entry.needsUseTaxReview)
+                }
+            }
+            .navigationTitle("Edit Receipt")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(entry)
+                        dismiss()
+                    }
+                }
             }
         }
     }
@@ -584,8 +766,11 @@ private struct OpsTab: View {
     @Binding var workerBaseURL: String
     @Binding var tokenInput: String
     let statusMessage: String
+    let isUploadingIndex: Bool
     let onSaveToken: () -> Void
-    let onDeploy: () -> Void
+    let onUploadIndexHTML: (URL) -> Void
+
+    @State private var showFileImporter = false
 
     var body: some View {
         NavigationStack {
@@ -606,10 +791,30 @@ private struct OpsTab: View {
                         Button("Save Token to Keychain", action: onSaveToken)
                             .buttonStyle(.borderedProminent)
                             .frame(maxWidth: .infinity)
+                    }
+                    .padding()
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
 
-                        Button("Trigger GitHub Deploy", action: onDeploy)
-                            .buttonStyle(.bordered)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Website Update")
+                            .font(.headline)
+                        Text("Pick an updated index.html from Files or iCloud Drive to push directly to your website repo.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+
+                        Button {
+                            showFileImporter = true
+                        } label: {
+                            HStack {
+                                if isUploadingIndex { ProgressView().tint(.white) }
+                                Label("Upload index.html to Website Repo", systemImage: "doc.badge.arrow.up")
+                                    .fontWeight(.semibold)
+                            }
                             .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isUploadingIndex)
 
                         Text(statusMessage)
                             .font(.footnote)
@@ -621,7 +826,16 @@ private struct OpsTab: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Ops")
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.html]
+            ) { result in
+                if case .success(let url) = result {
+                    onUploadIndexHTML(url)
+                }
+            }
         }
     }
 }
