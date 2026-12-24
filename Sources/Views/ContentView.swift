@@ -1527,7 +1527,7 @@ private struct WebsiteEditor: View {
                 }
                 Section("Prices (switch off to hide)") {
                     ForEach(current.services, id: \.name) { service in
-                        HStack {
+                        HStack(spacing: 20) {
                             Toggle(service.name, isOn: Binding(
                                 get: { !hidden.contains(service.name) },
                                 set: { if $0 { hidden.remove(service.name) } else { hidden.insert(service.name) } }
@@ -1535,6 +1535,7 @@ private struct WebsiteEditor: View {
                             if service.price != nil {
                                 TextField("$", text: Binding(get: { prices[service.name] ?? "" }, set: { prices[service.name] = $0 }))
                                     .keyboardType(.decimalPad)
+                                    .multilineTextAlignment(.trailing)
                                     .frame(width: 60)
                             } else {
                                 // Same width as a price, so every switch lines up.
