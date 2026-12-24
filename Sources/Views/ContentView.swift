@@ -233,24 +233,21 @@ struct ContentView: View {
             }
             .sorted { $0.1 < $1.1 }
 
-        if let match = candidates.first?.0 {
-            selectedBookingUID = match.uid
-            if let priceCents = match.priceCents {
-                noShowFeeDollars = String(format: "%.2f", Double(priceCents) * 0.5 / 100.0)
-            }
-            bookings = Array(items.prefix(5))
+        // Today and upcoming, soonest first.
+        let startOfToday = cal.startOfDay(for: now)
+        let upcoming = items
+            .filter { $0.startTime >= startOfToday }
+            .sorted { $0.startTime < $1.startTime }
+        bookings = Array(upcoming.prefix(20))
+
+        let match = candidates.first?.0
+        selectedBookingUID = match?.uid ?? ""
+        noShowFeeDollars = match?.priceCents.map { String(format: "%.2f", Double($0) * 0.5 / 100.0) } ?? ""
+        if let match {
             let mins = Int(now.timeIntervalSince(match.startTime) / 60)
-            matchBanner = "Auto-selected \(match.clientName ?? match.title) (\(mins)m past start) • UID: \(match.uid)"
+            matchBanner = "Auto-selected \(match.clientName ?? match.title) (\(mins)m past start)"
         } else {
-            let recentFive = Array(
-                items.sorted { $0.startTime > $1.startTime }.prefix(5)
-            )
-            bookings = recentFive
-            selectedBookingUID = recentFive.first?.uid ?? ""
-            if let priceCents = recentFive.first?.priceCents {
-                noShowFeeDollars = String(format: "%.2f", Double(priceCents) * 0.5 / 100.0)
-            }
-            matchBanner = "No booking 15–30m past start. Showing last 5 appointments."
+            matchBanner = "No one is 15–30m late. Tap an appointment to select it."
         }
     }
 
@@ -491,6 +488,14 @@ private struct BookingsTab: View {
     let onRefresh: () -> Void
     let onChargeNoShow: () -> Void
 
+    @State private var confirmCharge = false
+
+    private var chargeSummary: String {
+        let who = bookings.first { $0.uid == selectedBookingUID }?.clientName ?? "booking \(selectedBookingUID)"
+        let fee = noShowFeeDollars.isEmpty ? "the saved 50% fee" : "$\(noShowFeeDollars)"
+        return "Charge \(fee) to \(who)?"
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -524,7 +529,7 @@ private struct BookingsTab: View {
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.decimalPad)
 
-                        Button(action: onChargeNoShow) {
+                        Button { confirmCharge = true } label: {
                             HStack {
                                 if isChargingNoShow { ProgressView().tint(.brandBg) }
                                 Text("Charge 50% No-Show Fee")
@@ -546,7 +551,7 @@ private struct BookingsTab: View {
                     )
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Recent Appointments")
+                        Text("Today & Upcoming")
                             .font(.headline)
                             .foregroundStyle(.brandPink)
 
@@ -565,9 +570,8 @@ private struct BookingsTab: View {
                             ForEach(bookings) { item in
                                 Button {
                                     selectedBookingUID = item.uid
-                                    if let priceCents = item.priceCents {
-                                        noShowFeeDollars = String(format: "%.2f", Double(priceCents) * 0.5 / 100.0)
-                                    }
+                                    // Always reset, so one client's fee never carries to another.
+                                    noShowFeeDollars = item.priceCents.map { String(format: "%.2f", Double($0) * 0.5 / 100.0) } ?? ""
                                 } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 4) {
@@ -609,6 +613,10 @@ private struct BookingsTab: View {
             .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Bookings")
+            .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
+                Button("Charge card", role: .destructive, action: onChargeNoShow)
+                Button("Cancel", role: .cancel) {}
+            }
         }
     }
 }
@@ -638,10 +646,43 @@ private struct ReceiptsTab: View {
     @FocusState private var focusedField: ReceiptField?
     @State private var editingEntry: ReceiptLogEntry?
 
+    private var thisYear: [ReceiptLogEntry] {
+        logs.filter { Calendar.current.isDate($0.timestamp, equalTo: Date(), toGranularity: .year) }
+    }
+
+    private func sum(_ values: [String]) -> String {
+        let total = values.compactMap { Double($0.replacingOccurrences(of: ",", with: "")) }.reduce(0, +)
+        return String(format: "$%.2f", total)
+    }
+
+    private func csvFile() -> URL {
+        func q(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+        let rows = logs.map { e in
+            [e.timestamp.ISO8601Format(), e.vendor, e.total, e.taxPaid, e.category,
+             e.needsUseTaxReview ? "yes" : "no"].map(q).joined(separator: ",")
+        }
+        let csv = (["date,vendor,total,tax_paid,category,use_tax_review"] + rows).joined(separator: "\n")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("receipts.csv")
+        try? csv.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if !logs.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("This year: \(sum(thisYear.map(\.total))) spent")
+                                .font(.headline)
+                                .foregroundStyle(.brandText)
+                            Text("Tax paid \(sum(thisYear.map(\.taxPaid))). Use-tax review: \(sum(thisYear.filter(\.needsUseTaxReview).map(\.total))) in purchases.")
+                                .font(.footnote)
+                                .foregroundStyle(.brandMuted)
+                            ShareLink("Export all receipts (CSV)", item: csvFile())
+                        }
+                    }
+
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Receipt Capture")
                             .font(.headline)
