@@ -90,11 +90,20 @@ private struct ReceiptSaveResponse: Decodable {
     let id: String?
 }
 
+private enum AppTab: Hashable {
+    case today, bookings, receipts, money, clients
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("workerBaseURL") private var workerBaseURL = "https://estheticsbymiquel.cb4vzq9scc.workers.dev"
     @State private var tokenInput = ""
     @State private var statusMessage = "Ready"
+
+    // The Today tab stays until a successful load shows nothing booked today.
+    @State private var tab = AppTab.today
+    @State private var showToday = true
+    @State private var showSettings = false
 
     // Bookings state
     @State private var bookings: [BookingItem] = []
@@ -140,14 +149,17 @@ struct ContentView: View {
     }
 
     var body: some View {
-        TabView {
-            TodayTab(
-                bookings: bookings,
-                api: { path, method, body in await callWorker(path: path, method: method, body: body) },
-                refresh: { await loadBookings() },
-                settings: settingsScreen
-            )
-            .tabItem { Label("Today", systemImage: "sun.max") }
+        TabView(selection: $tab) {
+            if showToday {
+                TodayTab(
+                    bookings: bookings,
+                    api: { path, method, body in await callWorker(path: path, method: method, body: body) },
+                    refresh: { await loadBookings() },
+                    openSettings: { showSettings = true }
+                )
+                .tabItem { Label("Today", systemImage: "sun.max") }
+                .tag(AppTab.today)
+            }
 
             BookingsTab(
                 bookings: $bookings,
@@ -160,9 +172,11 @@ struct ContentView: View {
                 onRefresh: { Task { await loadBookings() } },
                 onChargeNoShow: { Task { await chargeNoShow() } },
                 onAction: { path, body in Task { await runBookingAction(path, body) } },
-                loadSlots: { item, day in await openSlots(for: item, on: day) }
+                loadSlots: { item, day in await openSlots(for: item, on: day) },
+                openSettings: { showSettings = true }
             )
             .tabItem { Label("Bookings", systemImage: "calendar") }
+            .tag(AppTab.bookings)
 
             ReceiptsTab(
                 vendor: $receiptVendor,
@@ -183,17 +197,21 @@ struct ContentView: View {
                 onDeleteLog: { entry in Task { await deleteReceiptLog(entry) } }
             )
             .tabItem { Label("Receipts", systemImage: "doc.text.viewfinder") }
+            .tag(AppTab.receipts)
 
             MoneyTab(receipts: receiptLogs) { path, method, body in
                 await callWorker(path: path, method: method, body: body)
             }
             .tabItem { Label("Money", systemImage: "dollarsign.circle") }
+            .tag(AppTab.money)
 
             ClientsTab { path, method, body in
                 await callWorker(path: path, method: method, body: body)
             }
             .tabItem { Label("Clients", systemImage: "person.2") }
+            .tag(AppTab.clients)
         }
+        .sheet(isPresented: $showSettings) { settingsScreen }
         .tint(.brandPink)
         .preferredColorScheme(.dark)
         .task {
@@ -202,7 +220,10 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { AppLock.lock() }
-            if phase == .active && AppLock.promptOnReturn { AppLock.unlock() }
+            if phase == .active && AppLock.promptOnReturn {
+                AppLock.unlock()
+                Task { await loadBookings(quiet: true) }
+            }
         }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
@@ -225,7 +246,16 @@ struct ContentView: View {
         }
     }
 
-    private func loadBookings() async {
+    private func setBookings(_ items: [BookingItem]) {
+        bookings = items.sorted { $0.startTime < $1.startTime }
+        let hasClients = items.contains { Calendar.current.isDateInToday($0.startTime) }
+        if !hasClients && tab == .today { tab = .bookings }
+        showToday = hasClients
+    }
+
+    // Quiet: updates the list when you return to the app, without touching the
+    // selected booking or a fee you were typing.
+    private func loadBookings(quiet: Bool = false) async {
         guard let base = normalizedBaseURL() else {
             matchBanner = "Add your address in Settings."
             return
@@ -250,6 +280,10 @@ struct ContentView: View {
             }
 
             let decoded = try JSONDecoder().decode(BookingsResponse.self, from: data)
+            if quiet {
+                setBookings(decoded.bookings)
+                return
+            }
             applyNoShowWindowSelection(decoded.bookings)
             statusMessage = "Loaded \(decoded.bookings.count) bookings"
         } catch {
@@ -271,7 +305,7 @@ struct ContentView: View {
             }
             .sorted { $0.1 < $1.1 }
 
-        bookings = items.sorted { $0.startTime < $1.startTime }
+        setBookings(items)
 
         let match = candidates.first?.0
         selectedBookingUID = match?.uid ?? ""
@@ -588,6 +622,7 @@ private struct BookingsTab: View {
     let onChargeNoShow: () -> Void
     let onAction: (String, [String: Any]) -> Void
     let loadSlots: (BookingItem, Date) async -> [Date]?
+    let openSettings: () -> Void
 
     @State private var confirmCharge = false
 
@@ -666,6 +701,7 @@ private struct BookingsTab: View {
             .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Bookings")
+            .toolbar { Button("Settings", systemImage: "gearshape", action: openSettings) }
             .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
                 Button("Charge card", role: .destructive, action: onChargeNoShow)
                 Button("Cancel", role: .cancel) {}
@@ -823,16 +859,15 @@ private struct DayReply: Decodable {
     let results: [DayStatus]
 }
 
-private struct TodayTab<Settings: View>: View {
+private struct TodayTab: View {
     let bookings: [BookingItem]
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     let refresh: @MainActor () async -> Void
-    let settings: Settings
+    let openSettings: () -> Void
 
     @State private var statuses: [String: DayStatus] = [:]
     @State private var earned: Int?
     @State private var notes: Client?
-    @State private var showSettings = false
 
     private var today: [BookingItem] {
         bookings.filter { Calendar.current.isDateInToday($0.startTime) }
@@ -880,8 +915,7 @@ private struct TodayTab<Settings: View>: View {
             .scrollContentBackground(.hidden)
             .background(Color.brandBg.ignoresSafeArea())
             .navigationTitle("Today")
-            .toolbar { Button("Settings", systemImage: "gearshape") { showSettings = true } }
-            .sheet(isPresented: $showSettings) { settings }
+            .toolbar { Button("Settings", systemImage: "gearshape", action: openSettings) }
             .refreshable {
                 await refresh()
                 await load()
