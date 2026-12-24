@@ -2854,7 +2854,7 @@ private struct ReceiptsTab: View {
                         .tint(.brandPink)
 
                         Toggle(isOn: $noTax) {
-                            Text("No sales tax charged (WA use-tax check)")
+                            Text("No sales tax charged")
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                             .tint(.brandPink)
@@ -3083,7 +3083,7 @@ private struct ReceiptEditSheet: View {
                         Text("Retail").tag("retail")
                         Text("Overhead").tag("overhead")
                     }
-                    Toggle("No sales tax charged (WA use-tax check)", isOn: $entry.needsUseTaxReview)
+                    Toggle("No sales tax charged", isOn: $entry.needsUseTaxReview)
                         .tint(.brandPink)
                 }
             }
