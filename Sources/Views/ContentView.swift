@@ -5,6 +5,7 @@ import Vision
 import UniformTypeIdentifiers
 import UIKit
 import LocalAuthentication
+import Network
 
 private extension Color {
     static let brandBg = Color(red: 13 / 255, green: 13 / 255, blue: 15 / 255)             // #0D0D0F
@@ -82,14 +83,25 @@ struct ReceiptLogEntry: Identifiable, Codable, Equatable {
     var taxPaid: String
     var category: String
     var needsUseTaxReview: Bool
-    let hasPhoto: Bool
+    var hasPhoto: Bool
     var httpStatus: Int
     var serverResponse: String
+    // Still has to reach the server. Optional so receipts saved by older versions still load.
+    var pending: Bool?
+    var deleted: Bool?
+
+    // The same id every time it's sent, so a retry never makes a second copy.
+    var syncId: String { serverId ?? id.uuidString.lowercased() }
+
+    func hasSameDetails(as other: ReceiptLogEntry) -> Bool {
+        vendor == other.vendor && total == other.total && taxPaid == other.taxPaid
+            && category == other.category && needsUseTaxReview == other.needsUseTaxReview
+    }
 }
 
 private struct ReceiptSaveResponse: Decodable {
-    let ok: Bool?
     let id: String?
+    let photoKey: String?
 }
 
 private enum AppTab: Hashable {
@@ -211,6 +223,7 @@ struct ContentView: View {
     @State private var isOCRRunning = false
     @State private var isSavingReceipt = false
     @State private var receiptLogs: [ReceiptLogEntry] = ReceiptLogStore.load()
+    @State private var isSyncingReceipts = false
 
     // Ops / website index.html uploader state
     @State private var isUploadingIndex = false
@@ -281,17 +294,17 @@ struct ContentView: View {
                 isOCRRunning: isOCRRunning,
                 isSavingReceipt: isSavingReceipt,
                 statusMessage: statusMessage,
-                logs: receiptLogs,
+                logs: visibleReceipts,
                 onSaveReceipt: { Task { await saveReceipt() } },
                 onClearPhoto: { capturedPhoto = nil },
                 onUpdateLog: { updated in Task { await updateReceiptLog(updated) } },
                 onDeleteLog: { entry in Task { await deleteReceiptLog(entry) } },
-                loadPhoto: { id in await loadReceiptPhoto(id) }
+                loadPhoto: { entry in await loadReceiptPhoto(entry) }
             )
             .tabItem { Label("Receipts", systemImage: "doc.text.viewfinder") }
             .tag(AppTab.receipts)
 
-            MoneyTab(receipts: receiptLogs) { path, method, body in
+            MoneyTab(receipts: visibleReceipts) { path, method, body in
                 await callWorker(path: path, method: method, body: body)
             }
             .tabItem { Label("Money", systemImage: "dollarsign.circle") }
@@ -313,6 +326,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { AppLock.lock() }
+            if phase == .active { Task { await syncReceipts() } }
             if phase == .active && AppLock.promptOnReturn {
                 AppLock.unlock()
                 Task { await loadBookings(quiet: true) }
@@ -338,6 +352,16 @@ struct ContentView: View {
             }
             await restoreReceipts()
         }
+        .task {
+            // Runs at launch and each time the connection comes back.
+            for await path in NWPathMonitor() where path.status == .satisfied {
+                await syncReceipts()
+            }
+        }
+    }
+
+    private var visibleReceipts: [ReceiptLogEntry] {
+        receiptLogs.filter { $0.deleted != true }
     }
 
     private func setBookings(_ items: [BookingItem]) {
@@ -462,7 +486,7 @@ struct ContentView: View {
             let result = await callWorker(path: path, method: "GET", body: nil)
             guard result.status == 200,
                   let page = try? JSONDecoder().decode(ReceiptPage.self, from: Data(result.body.utf8)) else { return }
-            let known = Set(receiptLogs.compactMap(\.serverId))
+            let known = Set(receiptLogs.map(\.syncId))
             var missing: [ReceiptLogEntry] = []
             for item in page.receipts where !known.contains(item.id) {
                 missing.append(ReceiptLogEntry(
@@ -487,36 +511,20 @@ struct ContentView: View {
         } while cursor != nil
     }
 
+    // Saved on the phone first, then sent, so bad signal can't lose a receipt or its photo.
     private func saveReceipt() async {
         dismissKeyboard()
         isSavingReceipt = true
         defer { isSavingReceipt = false }
 
-        var payload: [String: Any] = [
-            "vendor": receiptVendor,
-            "total": receiptTotal,
-            "taxPaid": receiptTax,
-            "category": receiptCategory,
-            "needsUseTaxReview": noTax
-        ]
-        if let image = capturedPhoto,
-           let jpeg = image.jpegData(compressionQuality: 0.72) {
-            payload["photoBase64"] = jpeg.base64EncodedString()
-            payload["photoMimeType"] = "image/jpeg"
+        let id = UUID()
+        if let photo = capturedPhoto, !ReceiptPhotoStore.save(photo, for: id) {
+            statusMessage = "Couldn't save the receipt photo. Your iPhone may be out of storage."
+            return
         }
-
-        let result = await callWorker(path: "/admin/receipts", method: "POST", body: payload)
-        let serverId: String? = {
-            guard let data = result.body.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(ReceiptSaveResponse.self, from: data) else {
-                return nil
-            }
-            return decoded.id
-        }()
-
-        let entry = ReceiptLogEntry(
-            id: UUID(),
-            serverId: serverId,
+        receiptLogs.insert(ReceiptLogEntry(
+            id: id,
+            serverId: nil,
             timestamp: Date(),
             vendor: receiptVendor.isEmpty ? "Unknown Vendor" : receiptVendor,
             total: receiptTotal.isEmpty ? "0.00" : receiptTotal,
@@ -524,52 +532,94 @@ struct ContentView: View {
             category: receiptCategory,
             needsUseTaxReview: noTax,
             hasPhoto: capturedPhoto != nil,
-            httpStatus: result.status,
-            serverResponse: result.body
-        )
-        if let serverId { receiptLogs.removeAll { $0.serverId == serverId } }
-        receiptLogs.insert(entry, at: 0)
+            httpStatus: 0,
+            serverResponse: "",
+            pending: true
+        ), at: 0)
         ReceiptLogStore.save(receiptLogs)
 
-        if (200...299).contains(result.status) {
-            receiptVendor = ""
-            receiptTotal = ""
-            receiptTax = ""
-            noTax = false
-            capturedPhoto = nil
-            selectedPhotoItem = nil
-        }
+        receiptVendor = ""
+        receiptTotal = ""
+        receiptTax = ""
+        noTax = false
+        capturedPhoto = nil
+        selectedPhotoItem = nil
+        Task { await syncReceipts() }
     }
 
-    private func updateReceiptLog(_ updated: ReceiptLogEntry) async {
-        dismissKeyboard()
-        var patched = updated
-        if let serverId = updated.serverId, !serverId.isEmpty {
-            let payload: [String: Any] = [
-                "vendor": updated.vendor,
-                "total": updated.total,
-                "taxPaid": updated.taxPaid,
-                "category": updated.category,
-                "needsUseTaxReview": updated.needsUseTaxReview
-            ]
-            let result = await callWorker(
-                path: "/admin/receipts/\(serverId)",
-                method: "PATCH",
-                body: payload
-            )
-            patched.httpStatus = result.status
-            patched.serverResponse = result.body
-        }
+    // Sends every new, edited or deleted receipt the server doesn't have yet.
+    private func syncReceipts() async {
+        guard !isSyncingReceipts else { return }
+        isSyncingReceipts = true
+        defer { isSyncingReceipts = false }
 
-        if let idx = receiptLogs.firstIndex(where: { $0.id == updated.id }) {
-            receiptLogs[idx] = patched
+        var refused: Set<UUID> = []
+        while let entry = receiptLogs.first(where: { $0.pending == true && !refused.contains($0.id) }) {
+            let result = await sendReceipt(entry)
+            if result.status == 0 { return } // Offline. Tries again when the connection is back.
+            guard let index = receiptLogs.firstIndex(where: { $0.id == entry.id }) else { continue }
+            receiptLogs[index].httpStatus = result.status
+            guard (200...299).contains(result.status) else {
+                refused.insert(entry.id)
+                ReceiptLogStore.save(receiptLogs)
+                continue
+            }
+            if entry.deleted == true {
+                receiptLogs.remove(at: index)
+                ReceiptPhotoStore.delete(entry.id)
+            } else {
+                let saved = try? JSONDecoder().decode(ReceiptSaveResponse.self, from: Data(result.body.utf8))
+                receiptLogs[index].serverId = saved?.id ?? entry.syncId
+                // Only let go of the phone's copy once the server says it has the photo.
+                if saved?.photoKey != nil { ReceiptPhotoStore.delete(entry.id) }
+                receiptLogs[index].hasPhoto = saved?.photoKey != nil || ReceiptPhotoStore.data(for: entry.id) != nil
+                // Edited or deleted while it was sending: leave it waiting so that goes out too.
+                let current = receiptLogs[index]
+                if current.deleted != true && current.hasSameDetails(as: entry) {
+                    receiptLogs[index].pending = nil
+                }
+            }
             ReceiptLogStore.save(receiptLogs)
         }
     }
 
-    private func loadReceiptPhoto(_ serverId: String) async -> UIImage? {
+    private func sendReceipt(_ entry: ReceiptLogEntry) async -> (status: Int, body: String) {
+        if entry.deleted == true {
+            return await callWorker(path: "/admin/receipts/\(entry.syncId)", method: "DELETE", body: nil)
+        }
+        var payload: [String: Any] = [
+            "id": entry.syncId,
+            "createdAt": entry.timestamp.ISO8601Format(),
+            "vendor": entry.vendor,
+            "total": entry.total,
+            "taxPaid": entry.taxPaid,
+            "category": entry.category,
+            "needsUseTaxReview": entry.needsUseTaxReview
+        ]
+        if let photo = ReceiptPhotoStore.data(for: entry.id) {
+            payload["photoBase64"] = photo.base64EncodedString()
+            payload["photoMimeType"] = "image/jpeg"
+        }
+        return await callWorker(path: "/admin/receipts", method: "POST", body: payload)
+    }
+
+    private func updateReceiptLog(_ updated: ReceiptLogEntry) async {
+        dismissKeyboard()
+        guard let index = receiptLogs.firstIndex(where: { $0.id == updated.id }) else { return }
+        receiptLogs[index].vendor = updated.vendor
+        receiptLogs[index].total = updated.total
+        receiptLogs[index].taxPaid = updated.taxPaid
+        receiptLogs[index].category = updated.category
+        receiptLogs[index].needsUseTaxReview = updated.needsUseTaxReview
+        receiptLogs[index].pending = true
+        ReceiptLogStore.save(receiptLogs)
+        await syncReceipts()
+    }
+
+    private func loadReceiptPhoto(_ entry: ReceiptLogEntry) async -> UIImage? {
+        if let data = ReceiptPhotoStore.data(for: entry.id) { return UIImage(data: data) }
         guard let token = KeychainStore.load(), let base = normalizedBaseURL(),
-              let url = URL(string: base + "/admin/receipts/\(serverId)/photo") else { return nil }
+              let url = URL(string: base + "/admin/receipts/\(entry.syncId)/photo") else { return nil }
         var req = URLRequest(url: url)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -577,17 +627,13 @@ struct ContentView: View {
         return UIImage(data: data)
     }
 
+    // Hidden right away, then removed for good once the server has deleted it too.
     private func deleteReceiptLog(_ entry: ReceiptLogEntry) async {
-        if let serverId = entry.serverId, !serverId.isEmpty {
-            _ = await callWorker(
-                path: "/admin/receipts/\(serverId)",
-                method: "DELETE",
-                body: nil
-            )
-        }
-        receiptLogs.removeAll { $0.id == entry.id }
+        guard let index = receiptLogs.firstIndex(where: { $0.id == entry.id }) else { return }
+        receiptLogs[index].deleted = true
+        receiptLogs[index].pending = true
         ReceiptLogStore.save(receiptLogs)
-        statusMessage = "Deleted receipt log"
+        await syncReceipts()
     }
 
     private func uploadIndexHTML(from fileURL: URL) async {
@@ -2348,7 +2394,7 @@ private struct ReceiptsTab: View {
     let onClearPhoto: () -> Void
     let onUpdateLog: (ReceiptLogEntry) -> Void
     let onDeleteLog: (ReceiptLogEntry) -> Void
-    let loadPhoto: @MainActor (String) async -> UIImage?
+    let loadPhoto: @MainActor (ReceiptLogEntry) async -> UIImage?
 
     @FocusState private var focusedField: ReceiptField?
     @State private var editingEntry: ReceiptLogEntry?
@@ -2534,12 +2580,22 @@ private struct ReceiptsTab: View {
                                     Text("\(entry.category.capitalized) • Tax $\(entry.taxPaid)\(entry.needsUseTaxReview ? " • WA Use-Tax Review" : "")\(entry.hasPhoto ? " • Photo" : "")")
                                         .font(.caption)
                                         .foregroundStyle(.brandMuted)
+                                    if entry.pending == true {
+                                        Text("Not backed up yet. It will send by itself.")
+                                            .font(.caption)
+                                            .foregroundStyle(.brandPink)
+                                    } else if entry.serverId == nil {
+                                        // Failed in an older version, which didn't keep the photo.
+                                        Button("Only on this phone. Back it up") { onUpdateLog(entry) }
+                                            .font(.caption)
+                                            .tint(.brandPink)
+                                    }
                                     HStack {
                                         Text("\(entry.timestamp.formatted(date: .abbreviated, time: .shortened))")
                                             .font(.caption2)
-                                            .foregroundStyle(entry.httpStatus == 200 || entry.httpStatus == 201 ? .brandMuted : .brandPink)
+                                            .foregroundStyle(.brandMuted)
                                         Spacer()
-                                        if entry.hasPhoto && entry.serverId != nil {
+                                        if entry.hasPhoto && (entry.serverId != nil || entry.pending == true) {
                                             Button {
                                                 photoEntry = entry
                                             } label: {
@@ -2603,7 +2659,7 @@ private struct ReceiptsTab: View {
 
 private struct ReceiptPhotoSheet: View {
     let entry: ReceiptLogEntry
-    let loadPhoto: @MainActor (String) async -> UIImage?
+    let loadPhoto: @MainActor (ReceiptLogEntry) async -> UIImage?
     @State private var photo: UIImage?
     @State private var failed = false
     @State private var zoomed = false
@@ -2657,7 +2713,7 @@ private struct ReceiptPhotoSheet: View {
 
     private func load() async {
         failed = false
-        guard let id = entry.serverId, let image = await loadPhoto(id) else {
+        guard let image = await loadPhoto(entry) else {
             failed = true
             return
         }
@@ -2901,6 +2957,27 @@ private struct CameraPickerView: UIViewControllerRepresentable {
             parent.dismiss()
         }
     }
+}
+
+// Photos of receipts that haven't reached the server yet.
+enum ReceiptPhotoStore {
+    private static func file(_ id: UUID) -> URL {
+        URL.applicationSupportDirectory.appending(path: "receipt-\(id.uuidString).jpg")
+    }
+
+    static func save(_ image: UIImage, for id: UUID) -> Bool {
+        guard let jpeg = image.jpegData(compressionQuality: 0.72) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
+            try jpeg.write(to: file(id), options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func data(for id: UUID) -> Data? { try? Data(contentsOf: file(id)) }
+    static func delete(_ id: UUID) { try? FileManager.default.removeItem(at: file(id)) }
 }
 
 enum ReceiptLogStore {
