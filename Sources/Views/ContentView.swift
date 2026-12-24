@@ -635,7 +635,7 @@ private struct ClientRef: Decodable, Identifiable {
 }
 
 private struct ClientsTab: View {
-    let api: (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var unlocked = false
@@ -787,7 +787,7 @@ private struct SiteConfig: Decodable {
 }
 
 private struct WebsiteEditor: View {
-    let api: (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
 
     @State private var site: SiteConfig?
     @State private var prices: [String: String] = [:]
@@ -912,7 +912,7 @@ private func shortDate(_ seconds: Double) -> String {
 
 private struct MoneyTab: View {
     let receipts: [ReceiptLogEntry]
-    let api: (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
 
     @State private var summary: MoneySummary?
     @State private var message = ""
@@ -1513,7 +1513,7 @@ private struct ReceiptEditSheet: View {
 }
 
 private struct OpsTab: View {
-    let api: (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     @Binding var workerBaseURL: String
     @Binding var tokenInput: String
     let statusMessage: String
