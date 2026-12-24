@@ -15,6 +15,17 @@ private extension Color {
     static let brandMuted = Color(red: 184 / 255, green: 179 / 255, blue: 174 / 255)       // #B8B3AE
 }
 
+private extension ShapeStyle where Self == Color {
+    static var brandBg: Color { Color.brandBg }
+    static var brandSurface: Color { Color.brandSurface }
+    static var brandSurfaceElevated: Color { Color.brandSurfaceElevated }
+    static var brandPink: Color { Color.brandPink }
+    static var brandBorder: Color { Color.brandBorder }
+    static var brandText: Color { Color.brandText }
+    static var brandMuted: Color { Color.brandMuted }
+}
+
+
 struct BookingItem: Identifiable, Decodable {
     let uid: String
     let title: String
