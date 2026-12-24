@@ -401,7 +401,7 @@ struct ContentView: View {
 
         let match = candidates.first?.0
         selectedBookingUID = match?.uid ?? ""
-        noShowFeeDollars = match?.priceCents.map { String(format: "%.2f", Double($0) * 0.5 / 100.0) } ?? ""
+        noShowFeeDollars = halfFee(match?.priceCents)
         if let match {
             let mins = Int(now.timeIntervalSince(match.startTime) / 60)
             matchBanner = "Auto-selected \(match.clientName ?? match.title) (\(mins)m past start)"
@@ -1796,6 +1796,13 @@ private struct MoneySummary: Decodable {
     var income: [Income]
 }
 
+// The 50% fee in dollars, or empty when the price isn't known.
+private func halfFee(_ cents: Int?) -> String {
+    guard let cents else { return "" }
+    let dollars = Double(cents) / 200
+    return String(format: "%.2f", dollars)
+}
+
 private func money(_ cents: Int) -> String {
     (Double(cents) / 100).formatted(.currency(code: "USD"))
 }
@@ -2004,6 +2011,46 @@ private struct ScheduleSection: View {
         if let entries = await TimeOff.load(api) { timeOff = entries }
     }
 
+    private func row(_ item: BookingItem) -> some View {
+        HStack {
+            Button {
+                selectedUID = item.uid
+                fee = halfFee(item.priceCents)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.clientName ?? item.title).fontWeight(.semibold).foregroundStyle(.brandText)
+                    Text(item.startTime.formatted(.dateTime.weekday().month().day().hour().minute()))
+                        .font(.caption).foregroundStyle(.brandMuted)
+                    Text(item.absent == true ? "\(item.title), no-show" : item.title)
+                        .font(.caption).foregroundStyle(.brandMuted)
+                    if item.pending == true {
+                        Text("Not confirmed, waiting for a card").font(.caption).foregroundStyle(.brandPink)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                if item.pending != true {
+                    Button("Text address") { Task { await textAddress(item) } }
+                }
+                if item.pending == true {
+                    Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
+                }
+                Button("Reschedule") { moving = item }
+                if item.startTime < Date() && item.email != nil {
+                    Button("Mark as no-show") { marking = item }
+                }
+                Button("Cancel booking", role: .destructive) { cancelling = item }
+            } label: {
+                Image(systemName: "ellipsis.circle").font(.title3)
+            }
+        }
+        .padding()
+        .background(selectedUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Picker("View", selection: $showWeek) {
@@ -2021,45 +2068,7 @@ private struct ScheduleSection: View {
             if visible.isEmpty {
                 Text("Nothing booked.").foregroundStyle(.brandMuted)
             }
-            ForEach(visible) { item in
-                HStack {
-                    Button {
-                        selectedUID = item.uid
-                        fee = item.priceCents.map { String(format: "%.2f", Double($0) * 0.5 / 100.0) } ?? ""
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.clientName ?? item.title).fontWeight(.semibold).foregroundStyle(.brandText)
-                            Text(item.startTime.formatted(.dateTime.weekday().month().day().hour().minute()))
-                                .font(.caption).foregroundStyle(.brandMuted)
-                            Text(item.absent == true ? "\(item.title), no-show" : item.title)
-                                .font(.caption).foregroundStyle(.brandMuted)
-                            if item.pending == true {
-                                Text("Not confirmed, waiting for a card").font(.caption).foregroundStyle(.brandPink)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-
-                    Menu {
-                        if item.pending != true {
-                            Button("Text address") { Task { await textAddress(item) } }
-                        }
-                        if item.pending == true {
-                            Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
-                        }
-                        Button("Reschedule") { moving = item }
-                        if item.startTime < Date() && item.email != nil {
-                            Button("Mark as no-show") { marking = item }
-                        }
-                        Button("Cancel booking", role: .destructive) { cancelling = item }
-                    } label: {
-                        Image(systemName: "ellipsis.circle").font(.title3)
-                    }
-                }
-                .padding()
-                .background(selectedUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
-            }
+            ForEach(visible) { item in row(item) }
         }
         .tint(.brandPink)
         .task { await loadTimeOff() }
