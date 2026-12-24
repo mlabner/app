@@ -1060,6 +1060,8 @@ private struct BookingsTab: View {
                                     ProgressView().tint(.brandPink)
                                 } else {
                                     Label("Refresh", systemImage: "arrow.clockwise")
+                                        .lineLimit(1)
+                                        .fixedSize()
                                         .foregroundStyle(.brandPink)
                                 }
                             }
@@ -2737,6 +2739,33 @@ private struct ReceiptsTab: View {
         return url
     }
 
+    private var takePhotoButton: some View {
+        Button {
+            focusedField = nil
+            showCamera = true
+        } label: {
+            Label("Take Photo", systemImage: "camera.fill")
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .foregroundStyle(.brandBg)
+        }
+        .brandProminentButton()
+        .tint(.brandPink)
+    }
+
+    private var photoLibraryButton: some View {
+        PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+            Label("Photo Library", systemImage: "photo.on.rectangle")
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .foregroundStyle(.brandPink)
+        }
+        .buttonStyle(.bordered)
+        .tint(.brandPink)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -2758,27 +2787,15 @@ private struct ReceiptsTab: View {
                             .font(.headline)
                             .foregroundStyle(.brandText)
 
-                        HStack(spacing: 12) {
-                            Button {
-                                focusedField = nil
-                                showCamera = true
-                            } label: {
-                                Label("Take Photo", systemImage: "camera.fill")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
-                                    .foregroundStyle(.brandBg)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 12) {
+                                takePhotoButton
+                                photoLibraryButton
                             }
-                            .brandProminentButton()
-                            .tint(.brandPink)
-
-                            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                                Label("Photo Library", systemImage: "photo.on.rectangle")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
-                                    .foregroundStyle(.brandPink)
+                            VStack(spacing: 12) {
+                                takePhotoButton
+                                photoLibraryButton
                             }
-                            .buttonStyle(.bordered)
-                            .tint(.brandPink)
                         }
 
                         if let image = capturedPhoto {
@@ -2836,7 +2853,10 @@ private struct ReceiptsTab: View {
                         .pickerStyle(.menu)
                         .tint(.brandPink)
 
-                        Toggle("No sales tax charged (WA use-tax check)", isOn: $noTax)
+                        Toggle(isOn: $noTax) {
+                            Text("No sales tax charged (WA use-tax check)")
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                             .tint(.brandPink)
 
                         Button {
@@ -2910,11 +2930,10 @@ private struct ReceiptsTab: View {
                                             .font(.caption)
                                             .tint(.brandPink)
                                     }
+                                    Text(entry.timestamp.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption)
+                                        .foregroundStyle(.brandMuted)
                                     HStack {
-                                        Text("\(entry.timestamp.formatted(date: .abbreviated, time: .shortened))")
-                                            .font(.caption2)
-                                            .foregroundStyle(.brandMuted)
-                                        Spacer()
                                         if entry.hasPhoto && (entry.serverId != nil || entry.pending == true) {
                                             Button {
                                                 photoEntry = entry
@@ -2942,6 +2961,8 @@ private struct ReceiptsTab: View {
                                         }
                                         .buttonStyle(.bordered)
                                     }
+                                    .lineLimit(1)
+                                    .fixedSize()
                                 }
                                 .padding()
                                 .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
