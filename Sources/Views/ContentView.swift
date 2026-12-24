@@ -779,9 +779,310 @@ private struct Client: Codable, Identifiable {
     var allergies = ""
     var medications = ""
     var serviceNotes = ""
-    var consentSigned = false
     var photoPermission = false
     var visits: [String] = []
+    var consents: [ConsentSummary]?
+}
+
+private struct ConsentSummary: Codable, Identifiable {
+    let id: String
+    let title: String
+    let signedAt: String
+}
+
+private struct ConsentForm: Decodable, Identifiable {
+    let id: String
+    let title: String
+    let risks: [String]
+    let tellMe: [String]
+}
+
+private struct ConsentForms: Decodable {
+    let version: String
+    let agreement: String
+    let forms: [ConsentForm]
+}
+
+private struct SignedConsent: Decodable {
+    let signedAt: String
+    let name: String
+    let photos: Bool
+    let agreement: String
+    let forms: [ConsentForm]
+    let signature: String
+}
+
+private struct ConsentRequest: Identifiable {
+    let id: String
+    let forms: [String]
+}
+
+private func signedDate(_ iso: String) -> String {
+    let parser = ISO8601DateFormatter()
+    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return parser.date(from: iso)?.formatted(date: .abbreviated, time: .shortened) ?? iso
+}
+
+private struct ConsentText: View {
+    let forms: [ConsentForm]
+    let agreement: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            ForEach(forms) { form in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(form.title).font(.title2.bold())
+                    Text("What can happen").font(.headline)
+                    bullets(form.risks)
+                    Text("Tell Miquel before we start if you have").font(.headline)
+                    bullets(form.tellMe)
+                }
+            }
+            Text("Your agreement").font(.headline)
+            Text(agreement)
+        }
+        .foregroundStyle(.brandText)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func bullets(_ items: [String]) -> some View {
+        ForEach(items, id: \.self) { item in
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("•")
+                Text(item)
+            }
+        }
+    }
+}
+
+// Full screen, so it can't be swiped away while the client is reading or signing.
+private struct ConsentSigningView: View {
+    let request: ConsentRequest
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let onSigned: (Bool, [ConsentSummary]) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var content: ConsentForms?
+    @State private var selected: Set<String> = []
+    @State private var reading = false
+    @State private var name = ""
+    @State private var photos: Bool?
+    @State private var strokes: [[CGPoint]] = []
+    @State private var drawing = false
+    @State private var saving = false
+    @State private var problem = ""
+
+    private var chosen: [ConsentForm] {
+        content?.forms.filter { selected.contains($0.id) } ?? []
+    }
+
+    private var signaturePath: Path {
+        Path { path in
+            for stroke in strokes { path.addLines(stroke) }
+        }
+    }
+
+    private var hasSignature: Bool {
+        strokes.reduce(0) { $0 + $1.count } > 10
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let content {
+                    if reading { form(content) } else { picker(content) }
+                } else {
+                    Text(problem.isEmpty ? "Loading..." : problem).foregroundStyle(.brandMuted).padding()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.brandBg.ignoresSafeArea())
+            .navigationTitle("Consent form")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            }
+        }
+        .tint(.brandPink)
+        .task { await load() }
+    }
+
+    private func picker(_ content: ConsentForms) -> some View {
+        List {
+            Section("What are they having done?") {
+                ForEach(content.forms) { form in
+                    Toggle(form.title, isOn: Binding(
+                        get: { selected.contains(form.id) },
+                        set: { if $0 { selected.insert(form.id) } else { selected.remove(form.id) } }
+                    ))
+                }
+            }
+            Button("Continue, then hand over the phone") { reading = true }
+                .disabled(selected.isEmpty)
+        }
+        .scrollContentBackground(.hidden)
+    }
+
+    private func form(_ content: ConsentForms) -> some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    ConsentText(forms: chosen, agreement: content.agreement)
+                    Text("May Miquel take before-and-after photos? It's fine to say no.").font(.headline)
+                    Picker("Photos", selection: $photos) {
+                        Text("Yes").tag(Bool?.some(true))
+                        Text("No").tag(Bool?.some(false))
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Your full name").font(.headline)
+                    TextField("Type your full name", text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .textContentType(.name)
+                        .submitLabel(.done)
+                }
+                .padding()
+            }
+            .scrollDismissesKeyboard(.interactively)
+
+            // Outside the scroll view, so drawing never scrolls the page.
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Sign with your finger").font(.headline)
+                    Spacer()
+                    Button("Clear") { strokes = [] }.disabled(strokes.isEmpty)
+                }
+                signaturePad
+                if !problem.isEmpty { Text(problem).font(.footnote).foregroundStyle(.brandPink) }
+                Button {
+                    Task { await submit(content.version) }
+                } label: {
+                    Text(saving ? "Saving..." : "I agree and sign")
+                        .fontWeight(.semibold)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .foregroundStyle(.brandBg)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(saving || photos == nil || !hasSignature || name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            .padding()
+            .background(Color.brandSurface)
+        }
+    }
+
+    private var signaturePad: some View {
+        ZStack {
+            Color.white
+            signaturePath.stroke(.black, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+        }
+        .frame(height: 130)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    if !drawing {
+                        dismissKeyboard()
+                        drawing = true
+                        strokes.append([])
+                    }
+                    strokes[strokes.count - 1].append(value.location)
+                }
+                .onEnded { _ in drawing = false }
+        )
+        .accessibilityLabel("Signature")
+    }
+
+    private func load() async {
+        guard content == nil else { return }
+        let reply = await api("/admin/consent-forms", "GET", nil)
+        guard let loaded = try? JSONDecoder().decode(ConsentForms.self, from: Data(reply.body.utf8)) else {
+            problem = "The form isn't loading. Check your connection, then close this and try again."
+            return
+        }
+        content = loaded
+        selected = Set(request.forms)
+        reading = !request.forms.isEmpty
+    }
+
+    private func submit(_ version: String) async {
+        guard let photos, let signature = signatureImage() else { return }
+        saving = true
+        defer { saving = false }
+        let reply = await api("/admin/clients/\(request.id)/consents", "POST", [
+            "version": version,
+            "forms": chosen.map(\.id),
+            "name": name,
+            "photos": photos,
+            "signature": signature.base64EncodedString()
+        ])
+        struct Saved: Decodable { let consents: [ConsentSummary] }
+        guard reply.status == 201,
+              let result = try? JSONDecoder().decode(Saved.self, from: Data(reply.body.utf8)) else {
+            problem = "Not saved. Nothing was lost, so check your connection and tap the button again."
+            return
+        }
+        onSigned(photos, result.consents)
+        dismiss()
+    }
+
+    private func signatureImage() -> Data? {
+        let box = signaturePath.boundingRect.insetBy(dx: -12, dy: -12)
+        guard box.width > 0, box.height > 0, box.width < 3000, box.height < 3000 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        return UIGraphicsImageRenderer(size: box.size, format: format).pngData { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: box.size))
+            context.cgContext.translateBy(x: -box.minX, y: -box.minY)
+            context.cgContext.addPath(signaturePath.cgPath)
+            context.cgContext.setStrokeColor(UIColor.black.cgColor)
+            context.cgContext.setLineWidth(2.5)
+            context.cgContext.setLineCap(.round)
+            context.cgContext.setLineJoin(.round)
+            context.cgContext.strokePath()
+        }
+    }
+}
+
+private struct SignedConsentView: View {
+    let clientID: String
+    let summary: ConsentSummary
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var record: SignedConsent?
+    @State private var message = "Loading..."
+
+    var body: some View {
+        ScrollView {
+            if let record {
+                VStack(alignment: .leading, spacing: 20) {
+                    ConsentText(forms: record.forms, agreement: record.agreement)
+                    LabeledContent("Photos", value: record.photos ? "Allowed" : "Not allowed")
+                    LabeledContent("Signed by", value: record.name)
+                    LabeledContent("Date", value: signedDate(record.signedAt))
+                    if let data = Data(base64Encoded: record.signature), let image = UIImage(data: data) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 130)
+                            .background(.white, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+                .padding()
+            } else {
+                Text(message).foregroundStyle(.brandMuted).padding()
+            }
+        }
+        .background(Color.brandBg.ignoresSafeArea())
+        .navigationTitle("Signed form")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            let reply = await api("/admin/clients/\(clientID)/consents/\(summary.id)", "GET", nil)
+            record = try? JSONDecoder().decode(SignedConsent.self, from: Data(reply.body.utf8))
+            if record == nil { message = "This form isn't loading. Go back and try again." }
+        }
+    }
 }
 
 private struct ClientRef: Decodable, Identifiable {
@@ -811,7 +1112,7 @@ private struct ClientsTab: View {
             .task { await load() }
             .navigationTitle("Clients")
             .sheet(item: $editing) { client in
-                ClientSheet(client: client, save: save, delete: remove)
+                ClientSheet(client: client, isNew: !clients.contains { $0.id == client.id }, api: api, save: save, delete: remove)
             }
         }
     }
@@ -854,12 +1155,15 @@ private struct ClientsTab: View {
 
 private struct ClientSheet: View {
     @State var client: Client
+    let isNew: Bool
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     let save: (Client) async -> Bool
     let delete: (Client) async -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var newVisit = ""
     @State private var saved: Client?
+    @State private var signing: ConsentRequest?
     @State private var editingVisit: Int?
     @State private var visitText = ""
     @State private var failed = false
@@ -893,8 +1197,25 @@ private struct ClientSheet: View {
                 Section("Before every service") {
                     TextField("Allergies and skin conditions", text: $client.allergies, axis: .vertical)
                     TextField("Medications (retinoids, etc.)", text: $client.medications, axis: .vertical)
-                    Toggle("Consent given", isOn: $client.consentSigned)
                     Toggle("Photos allowed", isOn: $client.photoPermission)
+                }
+                Section {
+                    ForEach(client.consents ?? []) { consent in
+                        NavigationLink {
+                            SignedConsentView(clientID: client.id, summary: consent, api: api)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(consent.title)
+                                Text("Signed \(signedDate(consent.signedAt))").font(.caption).foregroundStyle(.brandMuted)
+                            }
+                        }
+                    }
+                    Button("Sign a consent form") { signing = ConsentRequest(id: client.id, forms: []) }
+                        .disabled(isNew)
+                } header: {
+                    Text("Consent forms")
+                } footer: {
+                    if isNew { Text("Save this client first, then open them again to sign.") }
                 }
                 Section("Lash map and peel notes") {
                     TextField("Curl, length, strength...", text: $client.serviceNotes, axis: .vertical)
@@ -936,6 +1257,14 @@ private struct ClientSheet: View {
                 }
             }
             .task { if saved == nil { saved = client } }
+            .fullScreenCover(item: $signing) { request in
+                ConsentSigningView(request: request, api: api) { photos, consents in
+                    client.photoPermission = photos
+                    client.consents = consents
+                    saved?.photoPermission = photos
+                    saved?.consents = consents
+                }
+            }
             .alert(
                 "Edit visit note",
                 isPresented: Binding(get: { editingVisit != nil }, set: { if !$0 { editingVisit = nil } }),
@@ -966,6 +1295,7 @@ private struct DayStatus: Decodable {
     let hasCard: Bool
     let clientId: String?
     let consentSigned: Bool
+    let needsForms: [String]?
     let priceCents: Int?
 }
 
@@ -982,6 +1312,7 @@ private struct TodayTab: View {
     @State private var statuses: [String: DayStatus] = [:]
     @State private var earned: Int?
     @State private var notes: Client?
+    @State private var signing: ConsentRequest?
 
     private var today: [BookingItem] {
         bookings.filter { Calendar.current.isDateInToday($0.startTime) }
@@ -1039,6 +1370,9 @@ private struct TodayTab: View {
                         Text(next.title).foregroundStyle(.brandMuted)
                         if let status = statuses[next.uid] {
                             flags(status)
+                            if let id = status.clientId, let forms = status.needsForms, !forms.isEmpty {
+                                Button("Sign consent form") { signing = ConsentRequest(id: id, forms: forms) }
+                            }
                             if let notes, notes.id == status.clientId {
                                 line("Allergies", notes.allergies)
                                 line("Medications", notes.medications)
@@ -1072,6 +1406,9 @@ private struct TodayTab: View {
                 }.value
             }
             .task(id: today.map(\.uid)) { await load() }
+            .fullScreenCover(item: $signing) { request in
+                ConsentSigningView(request: request, api: api) { _, _ in Task { await load() } }
+            }
         }
     }
 
@@ -1082,7 +1419,7 @@ private struct TodayTab: View {
             VStack(alignment: .leading) {
                 if !status.hasCard { Text("No card saved") }
                 if status.clientId == nil { Text("No client file") }
-                else if !status.consentSigned { Text("No consent yet") }
+                else if !status.consentSigned { Text("Consent form not signed") }
             }
             .foregroundStyle(.brandPink)
         }
@@ -1877,7 +2214,7 @@ private struct OpsTab: View {
         struct Reply: Decodable { let total: Int; let next: Int?; let failed: [String] }
         addingQuestions = true
         defer { addingQuestions = false }
-        questionsResult = "Adding questions..."
+        questionsResult = "Updating questions..."
         var offset: Int? = 0
         var total = 0
         var failed: [String] = []
@@ -1893,7 +2230,7 @@ private struct OpsTab: View {
             offset = reply.next
         }
         questionsResult = failed.isEmpty
-            ? "Questions are on all \(total) booking links."
+            ? "Questions are up to date on all \(total) booking links."
             : "Done on \(total - failed.count) of \(total). Problems:\n" + failed.joined(separator: "\n")
     }
 
@@ -1910,18 +2247,18 @@ private struct OpsTab: View {
                             .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
                     }
                     Button { confirmQuestions = true } label: {
-                        Label("Add client questions to Cal.com", systemImage: "list.clipboard")
+                        Label("Update Cal.com booking questions", systemImage: "list.clipboard")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
                     }
                     .disabled(addingQuestions)
                     .confirmationDialog(
-                        "Add phone, allergies, medications, photo permission and consent to every booking link?",
+                        "Ask for phone, allergies and medications on every booking link, and remove the photo and consent questions?",
                         isPresented: $confirmQuestions,
                         titleVisibility: .visible
                     ) {
-                        Button("Add questions") { Task { await addQuestions() } }
+                        Button("Update questions") { Task { await addQuestions() } }
                         Button("Cancel", role: .cancel) {}
                     }
                     if !questionsResult.isEmpty {
