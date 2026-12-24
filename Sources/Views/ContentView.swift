@@ -119,8 +119,35 @@ struct ContentView: View {
     // Ops / website index.html uploader state
     @State private var isUploadingIndex = false
 
+    private var settingsScreen: some View {
+        OpsTab(
+                api: { path, method, body in await callWorker(path: path, method: method, body: body) },
+                workerBaseURL: $workerBaseURL,
+                tokenInput: $tokenInput,
+                statusMessage: statusMessage,
+                isUploadingIndex: isUploadingIndex,
+                onSaveToken: {
+                    KeychainStore.save(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines))
+                    tokenInput = ""
+                    dismissKeyboard()
+                    statusMessage = "Saved Worker token to Keychain"
+                },
+                onUploadIndexHTML: { fileURL in
+                    Task { await uploadIndexHTML(from: fileURL) }
+                }
+            )
+    }
+
     var body: some View {
         TabView {
+            TodayTab(
+                bookings: bookings,
+                api: { path, method, body in await callWorker(path: path, method: method, body: body) },
+                refresh: { await loadBookings() },
+                settings: settingsScreen
+            )
+            .tabItem { Label("Today", systemImage: "sun.max") }
+
             BookingsTab(
                 bookings: $bookings,
                 selectedBookingUID: $selectedBookingUID,
@@ -165,24 +192,6 @@ struct ContentView: View {
                 await callWorker(path: path, method: method, body: body)
             }
             .tabItem { Label("Clients", systemImage: "person.2") }
-
-            OpsTab(
-                api: { path, method, body in await callWorker(path: path, method: method, body: body) },
-                workerBaseURL: $workerBaseURL,
-                tokenInput: $tokenInput,
-                statusMessage: statusMessage,
-                isUploadingIndex: isUploadingIndex,
-                onSaveToken: {
-                    KeychainStore.save(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines))
-                    tokenInput = ""
-                    dismissKeyboard()
-                    statusMessage = "Saved Worker token to Keychain"
-                },
-                onUploadIndexHTML: { fileURL in
-                    Task { await uploadIndexHTML(from: fileURL) }
-                }
-            )
-            .tabItem { Label("Settings", systemImage: "gearshape") }
         }
         .tint(.brandPink)
         .preferredColorScheme(.dark)
@@ -771,6 +780,133 @@ private struct ClientSheet: View {
             .confirmationDialog("Delete this client for good?", isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("Delete", role: .destructive) { Task { await delete(client) } }
             }
+        }
+    }
+}
+
+private struct DayStatus: Decodable {
+    let uid: String
+    let hasCard: Bool
+    let clientId: String?
+    let consentSigned: Bool
+}
+
+private struct TodayTab<Settings: View>: View {
+    let bookings: [BookingItem]
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let refresh: @MainActor () async -> Void
+    let settings: Settings
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var statuses: [String: DayStatus] = [:]
+    @State private var earned: Int?
+    @State private var notes: Client?
+    @State private var showSettings = false
+
+    private var today: [BookingItem] {
+        bookings.filter { Calendar.current.isDateInToday($0.startTime) }
+    }
+
+    // Stays on the current client for 30 minutes after their start time.
+    private var next: BookingItem? {
+        today.first { $0.startTime > Date().addingTimeInterval(-30 * 60) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Earned today") {
+                    Text(earned.map { money($0) } ?? "Not loaded").font(.largeTitle.bold())
+                }
+                Section("Next client") {
+                    if let next {
+                        Text(next.clientName ?? next.title).font(.title2.bold())
+                        Text(next.startTime.formatted(date: .omitted, time: .shortened))
+                        Text(next.title).foregroundStyle(.brandMuted)
+                        if let status = statuses[next.uid] {
+                            flags(status)
+                            if let id = status.clientId {
+                                if let notes, notes.id == id {
+                                    line("Allergies", notes.allergies)
+                                    line("Medications", notes.medications)
+                                    line("Service notes", notes.serviceNotes)
+                                    line("Last visit", notes.visits.first ?? "")
+                                } else {
+                                    Button("Show client notes") { unlock(id) }
+                                }
+                            }
+                        }
+                    } else {
+                        Text("No more clients today.")
+                    }
+                }
+                Section("Today's schedule") {
+                    if today.isEmpty { Text("Nothing booked.") }
+                    ForEach(today) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            LabeledContent(item.clientName ?? item.title, value: item.startTime.formatted(date: .omitted, time: .shortened))
+                            if let status = statuses[item.uid] { flags(status).font(.caption) }
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color.brandBg.ignoresSafeArea())
+            .navigationTitle("Today")
+            .toolbar { Button("Settings", systemImage: "gearshape") { showSettings = true } }
+            .sheet(isPresented: $showSettings) { settings }
+            .refreshable {
+                await refresh()
+                await load()
+            }
+            .task(id: today.map(\.uid)) { await load() }
+            .onAppear { Task { await load() } }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { notes = nil }
+        }
+    }
+
+    @ViewBuilder private func flags(_ status: DayStatus) -> some View {
+        if status.hasCard && status.consentSigned {
+            Text("Card and consent on file").foregroundStyle(.green)
+        } else {
+            VStack(alignment: .leading) {
+                if !status.hasCard { Text("No card saved") }
+                if status.clientId == nil { Text("No client file") }
+                else if !status.consentSigned { Text("Consent not signed") }
+            }
+            .foregroundStyle(.orange)
+        }
+    }
+
+    private func line(_ label: String, _ value: String) -> some View {
+        LabeledContent(label, value: value.isEmpty ? "None noted" : value)
+    }
+
+    private func unlock(_ id: String) {
+        LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Open client notes") { @Sendable ok, _ in
+            guard ok else { return }
+            Task { @MainActor in
+                let reply = await api("/admin/clients/\(id)", "GET", nil)
+                notes = try? JSONDecoder().decode(Client.self, from: Data(reply.body.utf8))
+            }
+        }
+    }
+
+    private func load() async {
+        let list: [[String: String]] = today.map {
+            ["uid": $0.uid, "name": $0.clientName ?? "", "email": $0.email ?? ""]
+        }
+        let day = await api("/admin/day", "POST", ["bookings": list])
+        struct Reply: Decodable { let results: [DayStatus] }
+        if let reply = try? JSONDecoder().decode(Reply.self, from: Data(day.body.utf8)) {
+            statuses = Dictionary(reply.results.map { ($0.uid, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        let start = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+        let result = await api("/admin/money?since=\(start)", "GET", nil)
+        if let summary = try? JSONDecoder().decode(MoneySummary.self, from: Data(result.body.utf8)) {
+            earned = summary.stripeCents + summary.income.reduce(0) { $0 + $1.cents }
         }
     }
 }
