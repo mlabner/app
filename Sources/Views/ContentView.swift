@@ -35,18 +35,20 @@ struct BookingItem: Identifiable, Decodable {
     let priceCents: Int?
     let email: String?
     let absent: Bool?
+    let pending: Bool? // waiting for the client to save a card
     let eventTypeId: Int?
 
     var id: String { uid }
 
     enum CodingKeys: String, CodingKey {
-        case uid, title, clientName, startTime, priceCents, email, absent, eventTypeId
+        case uid, title, clientName, startTime, priceCents, email, absent, pending, eventTypeId
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         uid = try c.decode(String.self, forKey: .uid)
         eventTypeId = try c.decodeIfPresent(Int.self, forKey: .eventTypeId)
+        pending = try c.decodeIfPresent(Bool.self, forKey: .pending)
         email = try c.decodeIfPresent(String.self, forKey: .email)
         absent = try c.decodeIfPresent(Bool.self, forKey: .absent)
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Appointment"
@@ -339,7 +341,7 @@ struct ContentView: View {
 
     private func setBookings(_ items: [BookingItem]) {
         bookings = items.sorted { $0.startTime < $1.startTime }
-        let hasClients = items.contains { Calendar.current.isDateInToday($0.startTime) }
+        let hasClients = items.contains { Calendar.current.isDateInToday($0.startTime) && $0.pending != true }
         if !hasClients && tab == .today { tab = .bookings }
         showToday = hasClients
     }
@@ -387,7 +389,7 @@ struct ContentView: View {
         let cal = Calendar.current
 
         let candidates = items
-            .filter { cal.isDateInToday($0.startTime) }
+            .filter { cal.isDateInToday($0.startTime) && $0.pending != true }
             .compactMap { item -> (BookingItem, TimeInterval)? in
                 let elapsed = now.timeIntervalSince(item.startTime)
                 guard elapsed >= 15 * 60 && elapsed <= 30 * 60 else { return nil }
@@ -1407,7 +1409,7 @@ private struct TodayTab: View {
     @State private var signing: ConsentRequest?
 
     private var today: [BookingItem] {
-        bookings.filter { Calendar.current.isDateInToday($0.startTime) }
+        bookings.filter { Calendar.current.isDateInToday($0.startTime) && $0.pending != true }
     }
 
     // Stays on the current client for 30 minutes after their start time.
@@ -1933,12 +1935,18 @@ private struct ScheduleSection: View {
                                 .font(.caption).foregroundStyle(.brandMuted)
                             Text(item.absent == true ? "\(item.title), no-show" : item.title)
                                 .font(.caption).foregroundStyle(.brandMuted)
+                            if item.pending == true {
+                                Text("Not confirmed, waiting for a card").font(.caption).foregroundStyle(.brandPink)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.plain)
 
                     Menu {
+                        if item.pending == true {
+                            Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
+                        }
                         Button("Reschedule") { moving = item }
                         if item.startTime < Date() && item.email != nil {
                             Button("Mark as no-show") { marking = item }
@@ -1968,7 +1976,7 @@ private struct ScheduleSection: View {
         }
         .sheet(item: $moving) { item in
             SlotPickerSheet(item: item, loadSlots: loadSlots) { slot in
-                onAction(path(item, "reschedule"), ["start": slot.ISO8601Format()])
+                onAction(path(item, "reschedule"), ["start": slot.ISO8601Format(), "pending": item.pending == true])
             }
         }
         .sheet(isPresented: $showTimeOff, onDismiss: { Task { await loadTimeOff() } }) {
@@ -2512,7 +2520,7 @@ private struct OpsTab: View {
         struct Reply: Decodable { let total: Int; let next: Int?; let failed: [String] }
         addingQuestions = true
         defer { addingQuestions = false }
-        questionsResult = "Updating questions..."
+        questionsResult = "Updating booking links..."
         var offset: Int? = 0
         var total = 0
         var failed: [String] = []
@@ -2528,7 +2536,7 @@ private struct OpsTab: View {
             offset = reply.next
         }
         questionsResult = failed.isEmpty
-            ? "Questions are up to date on all \(total) booking links."
+            ? "All \(total) booking links are up to date."
             : "Done on \(total - failed.count) of \(total). Problems:\n" + failed.joined(separator: "\n")
     }
 
@@ -2545,18 +2553,18 @@ private struct OpsTab: View {
                             .brandGlassRow()
                     }
                     Button { confirmQuestions = true } label: {
-                        Label("Update Cal.com booking questions", systemImage: "list.clipboard")
+                        Label("Update Cal.com booking links", systemImage: "list.clipboard")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .brandGlassRow()
                     }
                     .disabled(addingQuestions)
                     .confirmationDialog(
-                        "Ask for phone, allergies and medications on every booking link, and remove the photo and consent questions?",
+                        "On every booking link: ask for phone, allergies and medications, and keep bookings unconfirmed until a card is saved?",
                         isPresented: $confirmQuestions,
                         titleVisibility: .visible
                     ) {
-                        Button("Update questions") { Task { await addQuestions() } }
+                        Button("Update links") { Task { await addQuestions() } }
                         Button("Cancel", role: .cancel) {}
                     }
                     if !questionsResult.isEmpty {
