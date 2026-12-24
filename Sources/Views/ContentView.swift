@@ -1704,6 +1704,85 @@ private struct WebsiteEditor: View {
     }
 }
 
+private struct AddressSettings: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var address = ""
+    @State private var loaded = false
+    @State private var note = ""
+    @State private var link = ""
+    @State private var confirmLink = false
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Street, city, state, ZIP", text: $address, axis: .vertical)
+                    .textContentType(.fullStreetAddress)
+                Button("Save address") { Task { await save() } }.disabled(!loaded)
+                if !note.isEmpty { Text(note).foregroundStyle(.brandMuted) }
+            } header: {
+                Text("Your address")
+            } footer: {
+                Text("Only clients with a confirmed booking see this. It shows on your website after they save a card, and in the text.")
+            }
+            Section {
+                Button("Create shortcut link") { confirmLink = true }
+                if !link.isEmpty {
+                    Button("Copy link") {
+                        UIPasteboard.general.string = link
+                        note = ""
+                        copied = true
+                    }
+                    if copied { Text("Copied. Paste it into your shortcut.").foregroundStyle(.brandMuted) }
+                }
+            } header: {
+                Text("iPhone shortcut")
+            } footer: {
+                Text("Gives your shortcut the clients who still need the address, once each. Keep it private: it includes names and phone numbers.")
+            }
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .navigationTitle("Address and texts")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+        .confirmationDialog("Create a new link? An earlier one will stop working.", isPresented: $confirmLink, titleVisibility: .visible) {
+            Button("Create link") { Task { await createLink() } }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    @State private var copied = false
+
+    private func load() async {
+        guard !loaded else { return }
+        struct Reply: Decodable { let address: String }
+        let result = await api("/admin/address", "GET", nil)
+        if let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) {
+            address = reply.address
+            loaded = true
+        } else if !Task.isCancelled {
+            note = "Not loading. Details are in Settings."
+        }
+    }
+
+    private func save() async {
+        dismissKeyboard()
+        let result = await api("/admin/address", "PUT", ["address": address])
+        note = result.status == 200 ? "Saved" : "Not saved. Check Settings."
+    }
+
+    private func createLink() async {
+        struct Reply: Decodable { let link: String }
+        let result = await api("/admin/shortcut-link", "POST", [:])
+        copied = false
+        if let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) {
+            link = reply.link
+        } else {
+            note = "Couldn't create the link. Check Settings."
+        }
+    }
+}
+
 private struct MoneySummary: Decodable {
     struct Payout: Decodable, Identifiable { let id: String; let cents: Int; let status: String; let date: Double }
     struct Payment: Decodable, Identifiable { let id: String; let cents: Int; let refundedCents: Int; let date: Double; let label: String }
@@ -1882,6 +1961,7 @@ private struct ScheduleSection: View {
     @State private var marking: BookingItem?
     @State private var showTimeOff = false
     @State private var timeOff: [TimeOff] = []
+    @State private var textProblem = ""
 
     private var visible: [BookingItem] {
         let cal = Calendar.current
@@ -1900,6 +1980,24 @@ private struct ScheduleSection: View {
         let first = isoDay(range?.start ?? day)
         let last = isoDay(range?.end.addingTimeInterval(-1) ?? day)
         return timeOff.filter { $0.firstDay <= last && $0.lastDay >= first }
+    }
+
+    // Opens Messages with the text filled in, from your own number. You press send.
+    private func textAddress(_ item: BookingItem) async {
+        struct Reply: Decodable { let phone: String; let message: String }
+        struct Problem: Decodable { let error: String }
+        let result = await api(path(item, "text"), "GET", nil)
+        let data = Data(result.body.utf8)
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        guard result.status == 200,
+              let reply = try? JSONDecoder().decode(Reply.self, from: data),
+              let body = reply.message.addingPercentEncoding(withAllowedCharacters: allowed),
+              let url = URL(string: "sms:\(reply.phone.filter { $0.isNumber || $0 == "+" })&body=\(body)") else {
+            textProblem = (try? JSONDecoder().decode(Problem.self, from: data))?.error ?? "Couldn't get the details. Check Settings."
+            return
+        }
+        await UIApplication.shared.open(url)
     }
 
     private func loadTimeOff() async {
@@ -1944,6 +2042,9 @@ private struct ScheduleSection: View {
                     .buttonStyle(.plain)
 
                     Menu {
+                        if item.pending != true {
+                            Button("Text address") { Task { await textAddress(item) } }
+                        }
                         if item.pending == true {
                             Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
                         }
@@ -1962,6 +2063,11 @@ private struct ScheduleSection: View {
         }
         .tint(.brandPink)
         .task { await loadTimeOff() }
+        .alert("Can't text the address", isPresented: Binding(get: { !textProblem.isEmpty }, set: { if !$0 { textProblem = "" } })) {
+            Button("OK") {}
+        } message: {
+            Text(textProblem)
+        }
         .alert("Cancel this booking?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }), presenting: cancelling) { item in
             Button("Cancel booking", role: .destructive) { onAction(path(item, "cancel"), [:]) }
             Button("Keep it", role: .cancel) {}
@@ -2548,6 +2654,14 @@ private struct OpsTab: View {
                         WebsiteEditor(api: api)
                     } label: {
                         Label("Edit website", systemImage: "globe")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .brandGlassRow()
+                    }
+                    NavigationLink {
+                        AddressSettings(api: api)
+                    } label: {
+                        Label("Address and texts", systemImage: "mappin.and.ellipse")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .brandGlassRow()
