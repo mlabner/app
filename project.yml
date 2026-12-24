@@ -13,6 +13,8 @@ targets:
       path: Sources/App/Info.plist
       properties:
         CFBundleDisplayName: Esthetics Admin
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSCameraUsageDescription: Capture photos of supply and equipment receipts for tax logs.
         NSFaceIDUsageDescription: Unlock client files
         NSPhotoLibraryUsageDescription: Select receipt photos to attach to tax logs.
@@ -22,6 +24,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: Miquel.EstheticsAdmin
+        MARKETING_VERSION: "0.0.0"
+        CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "6.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
