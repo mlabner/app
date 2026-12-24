@@ -367,7 +367,12 @@ struct ContentView: View {
                 statusMessage: statusMessage,
                 isUploadingIndex: isUploadingIndex,
                 onSaveToken: {
-                    KeychainStore.save(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let token = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !token.isEmpty else { return }
+                    guard KeychainStore.save(token) else {
+                        statusMessage = "Keychain didn't save the token. Try again."
+                        return
+                    }
                     tokenInput = ""
                     dismissKeyboard()
                     statusMessage = "Saved Worker token to Keychain"
@@ -477,7 +482,7 @@ struct ContentView: View {
                 tabs
             }
         }
-        .sheet(isPresented: $showSettings) { settingsScreen }
+        .sheet(isPresented: $showSettings, onDismiss: { tokenInput = "" }) { settingsScreen }
         .tint(.brandPink)
         .preferredColorScheme(.dark)
         .task {
@@ -3093,6 +3098,30 @@ private struct OpsTab: View {
     @State private var confirmQuestions = false
     @State private var addingQuestions = false
     @State private var questionsResult = ""
+    @State private var showToken = false
+    @State private var tokenNote = ""
+
+    private func pullToken() {
+        dismissKeyboard()
+        if let token = KeychainStore.load(), !token.isEmpty {
+            tokenInput = token
+            tokenNote = "This is the token this device is using."
+        } else if let token = KeychainStore.load(fromICloud: true), !token.isEmpty {
+            tokenInput = token
+            tokenNote = "Found the token from your other device. Tap Save Token to Keychain to use it here."
+        } else {
+            tokenNote = "No token found on this device or in iCloud Keychain."
+        }
+    }
+
+    // Clears itself from the clipboard, because this token opens everything.
+    private func copyToken() {
+        UIPasteboard.general.setItems(
+            [[UTType.utf8PlainText.identifier: tokenInput]],
+            options: [.expirationDate: Date().addingTimeInterval(120)]
+        )
+        tokenNote = "Copied for 2 minutes."
+    }
 
     private func addQuestions() async {
         struct Reply: Decodable { let total: Int; let next: Int?; let failed: [String] }
@@ -3166,8 +3195,25 @@ private struct OpsTab: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
 
-                        SecureField("Paste Worker Admin Token", text: $tokenInput)
+                        HStack(spacing: 12) {
+                            Group {
+                                if showToken {
+                                    TextField("Paste Worker Admin Token", text: $tokenInput)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                } else {
+                                    SecureField("Paste Worker Admin Token", text: $tokenInput)
+                                }
+                            }
                             .textFieldStyle(.roundedBorder)
+                            if !tokenInput.isEmpty {
+                                Button(showToken ? "Hide token" : "Show token", systemImage: showToken ? "eye.slash" : "eye") {
+                                    showToken.toggle()
+                                }
+                                Button("Copy token", systemImage: "doc.on.doc", action: copyToken)
+                            }
+                        }
+                        .labelStyle(.iconOnly)
 
                         Button(action: onSaveToken) {
                             Text("Save Token to Keychain")
@@ -3178,6 +3224,20 @@ private struct OpsTab: View {
                         }
                         .brandProminentButton()
                         .tint(.brandPink)
+                        .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        Button(action: pullToken) {
+                            Text("Get Token from Keychain")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.brandPink)
+
+                        if !tokenNote.isEmpty {
+                            Text(tokenNote).font(.footnote).foregroundStyle(.brandMuted)
+                        }
                     }
                     .padding()
                     .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
@@ -3319,30 +3379,36 @@ enum KeychainStore {
     private static let service = "esthetics.admin.worker"
     private static let account = "admin_token"
 
-    static func save(_ value: String) {
-        let data = Data(value.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = data
-        SecItemAdd(add as CFDictionary, nil)
-    }
-
-    static func load() -> String? {
-        let query: [String: Any] = [
+    private static func item(iCloud: Bool) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
+            kSecAttrSynchronizable as String: iCloud
         ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
+    }
+
+    private static func write(_ value: String, iCloud: Bool) -> Bool {
+        let query = item(iCloud: iCloud)
+        let change: [String: Any] = [kSecValueData as String: Data(value.utf8)]
+        let status = SecItemUpdate(query as CFDictionary, change as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+        return SecItemAdd(query.merging(change) { $1 } as CFDictionary, nil) == errSecSuccess
+    }
+
+    // The iCloud copy lets your other device find it. Only this device's copy has to work.
+    static func save(_ value: String) -> Bool {
+        _ = write(value, iCloud: true)
+        return write(value, iCloud: false)
+    }
+
+    static func load(fromICloud: Bool = false) -> String? {
+        var query = item(iCloud: fromICloud)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var found: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess,
+              let data = found as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
 }
