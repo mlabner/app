@@ -819,6 +819,10 @@ private struct DayStatus: Decodable {
     let consentSigned: Bool
 }
 
+private struct DayReply: Decodable {
+    let results: [DayStatus]
+}
+
 private struct TodayTab<Settings: View>: View {
     let bookings: [BookingItem]
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
@@ -909,8 +913,7 @@ private struct TodayTab<Settings: View>: View {
             ["uid": $0.uid, "name": $0.clientName ?? "", "email": $0.email ?? ""]
         }
         let day = await api("/admin/day", "POST", ["bookings": list])
-        struct Reply: Decodable { let results: [DayStatus] }
-        if let reply = try? JSONDecoder().decode(Reply.self, from: Data(day.body.utf8)) {
+        if let reply = try? JSONDecoder().decode(DayReply.self, from: Data(day.body.utf8)) {
             statuses = Dictionary(reply.results.map { ($0.uid, $0) }, uniquingKeysWith: { first, _ in first })
         }
         if let next, let id = statuses[next.uid]?.clientId {
