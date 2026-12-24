@@ -859,8 +859,26 @@ private struct ClientSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var newVisit = ""
+    @State private var saved: Client?
+    @State private var editingVisit: Int?
+    @State private var visitText = ""
     @State private var failed = false
     @State private var confirmDelete = false
+
+    // "Dec 24, 2026 at 4:29 AM: note" keeps its date when the note is edited.
+    private func splitVisit(_ visit: String) -> (date: String, note: String) {
+        guard let range = visit.range(of: ": ") else { return ("", visit) }
+        return (String(visit[..<range.upperBound]), String(visit[range.upperBound...]))
+    }
+
+    // Saves only the visit list, so other unsaved typing still waits for the Save button.
+    private func saveVisits() {
+        var updated = saved ?? client
+        updated.visits = client.visits
+        Task {
+            if await save(updated) { saved = updated } else { failed = true }
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -883,7 +901,20 @@ private struct ClientSheet: View {
                 }
                 Section("Visits") {
                     TextField("Notes from today", text: $newVisit, axis: .vertical)
-                    ForEach(client.visits, id: \.self) { Text($0) }
+                    ForEach(Array(client.visits.enumerated()), id: \.offset) { index, visit in
+                        Text(visit)
+                            .swipeActions(allowsFullSwipe: false) {
+                                Button("Delete", role: .destructive) {
+                                    client.visits.remove(at: index)
+                                    saveVisits()
+                                }
+                                Button("Edit") {
+                                    visitText = splitVisit(visit).note
+                                    editingVisit = index
+                                }
+                                .tint(.gray)
+                            }
+                    }
                 }
                 Button("Delete client", role: .destructive) { confirmDelete = true }
             }
@@ -903,6 +934,20 @@ private struct ClientSheet: View {
                     }
                     .disabled(client.name.isEmpty)
                 }
+            }
+            .task { if saved == nil { saved = client } }
+            .alert(
+                "Edit visit note",
+                isPresented: Binding(get: { editingVisit != nil }, set: { if !$0 { editingVisit = nil } }),
+                presenting: editingVisit
+            ) { index in
+                TextField("Note", text: $visitText)
+                Button("Save") {
+                    guard client.visits.indices.contains(index), !visitText.isEmpty else { return }
+                    client.visits[index] = splitVisit(client.visits[index]).date + visitText
+                    saveVisits()
+                }
+                Button("Cancel", role: .cancel) {}
             }
             .alert("Not saved", isPresented: $failed) {
                 Button("OK") {}
