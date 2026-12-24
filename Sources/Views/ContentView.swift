@@ -167,6 +167,7 @@ struct ContentView: View {
             .tabItem { Label("Clients", systemImage: "person.2") }
 
             OpsTab(
+                api: { path, method, body in await callWorker(path: path, method: method, body: body) },
                 workerBaseURL: $workerBaseURL,
                 tokenInput: $tokenInput,
                 statusMessage: statusMessage,
@@ -771,6 +772,120 @@ private struct ClientSheet: View {
                 Button("Delete", role: .destructive) { Task { await delete(client) } }
             }
         }
+    }
+}
+
+private struct SiteConfig: Decodable {
+    struct Service: Decodable { let name: String; let price: Double? }
+    struct Added: Decodable { let category: String; let label: String; let price: Double; let calLink: String }
+    let services: [Service]
+    let prices: [String: Double]
+    let hidden: [String]
+    var added: [Added]
+    var hours: String
+    var announcement: String
+}
+
+private struct WebsiteEditor: View {
+    let api: (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var site: SiteConfig?
+    @State private var prices: [String: String] = [:]
+    @State private var hidden: Set<String> = []
+    @State private var category = "lashes"
+    @State private var name = ""
+    @State private var price = ""
+    @State private var link = ""
+    @State private var result = ""
+
+    var body: some View {
+        Form {
+            if let current = site {
+                Section("Announcement") {
+                    TextField("Leave empty for none", text: Binding(get: { site?.announcement ?? "" }, set: { site?.announcement = $0 }), axis: .vertical)
+                }
+                Section("Hours shown on the site") {
+                    TextField("Leave empty to keep current", text: Binding(get: { site?.hours ?? "" }, set: { site?.hours = $0 }))
+                }
+                Section("Prices (switch off to hide)") {
+                    ForEach(current.services, id: \.name) { service in
+                        HStack {
+                            Toggle(service.name, isOn: Binding(
+                                get: { !hidden.contains(service.name) },
+                                set: { if $0 { hidden.remove(service.name) } else { hidden.insert(service.name) } }
+                            ))
+                            if service.price != nil {
+                                TextField("$", text: Binding(get: { prices[service.name] ?? "" }, set: { prices[service.name] = $0 }))
+                                    .keyboardType(.decimalPad)
+                                    .frame(width: 60)
+                            }
+                        }
+                    }
+                }
+                Section("Added services (swipe to remove)") {
+                    ForEach(current.added, id: \.label) { Text("\($0.label), $\($0.price.formatted())") }
+                        .onDelete { site?.added.remove(atOffsets: $0) }
+                    Picker("Category", selection: $category) {
+                        Text("Lashes").tag("lashes")
+                        Text("Brows").tag("brows")
+                        Text("Facials").tag("facials")
+                    }
+                    TextField("Service name", text: $name)
+                    TextField("Price", text: $price).keyboardType(.decimalPad)
+                    TextField("Cal.com link (ebmiquel/...)", text: $link)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Add to list") {
+                        site?.added.append(.init(category: category, label: name, price: Double(price) ?? 0, calLink: link))
+                        name = ""
+                        price = ""
+                        link = ""
+                    }
+                    .disabled(name.isEmpty || Double(price) == nil || link.isEmpty)
+                }
+                Button("Publish") { Task { await publish() } }
+            } else {
+                Text("Loading...")
+            }
+            if !result.isEmpty { Text(result) }
+        }
+        .navigationTitle("Website")
+        .task { if site == nil { await load() } }
+    }
+
+    private func load() async {
+        let reply = await api("/admin/site", "GET", nil)
+        guard reply.status == 200,
+              let loaded = try? JSONDecoder().decode(SiteConfig.self, from: Data(reply.body.utf8)) else {
+            result = "Couldn't load. Go back and check the message in Settings."
+            return
+        }
+        site = loaded
+        hidden = Set(loaded.hidden)
+        for service in loaded.services {
+            if let value = loaded.prices[service.name] ?? service.price {
+                prices[service.name] = value.formatted(.number.grouping(.never))
+            }
+        }
+    }
+
+    private func publish() async {
+        guard let site else { return }
+        var changed: [String: Double] = [:]
+        for service in site.services {
+            if let value = Double(prices[service.name] ?? ""), value != service.price {
+                changed[service.name] = value
+            }
+        }
+        let body: [String: Any] = [
+            "prices": changed,
+            "hidden": Array(hidden),
+            "added": site.added.map { ["category": $0.category, "label": $0.label, "price": $0.price, "calLink": $0.calLink] },
+            "hours": site.hours,
+            "announcement": site.announcement
+        ]
+        let reply = await api("/admin/site", "PUT", body)
+        result = reply.status == 200 ? "Published. The site updates in about a minute." : "Not published. Check Settings."
     }
 }
 
@@ -1398,6 +1513,7 @@ private struct ReceiptEditSheet: View {
 }
 
 private struct OpsTab: View {
+    let api: (String, String, [String: Any]?) async -> (status: Int, body: String)
     @Binding var workerBaseURL: String
     @Binding var tokenInput: String
     let statusMessage: String
@@ -1411,6 +1527,14 @@ private struct OpsTab: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    NavigationLink {
+                        WebsiteEditor(api: api)
+                    } label: {
+                        Label("Edit website", systemImage: "globe")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    }
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Cloudflare Worker Connection")
                             .font(.headline)
