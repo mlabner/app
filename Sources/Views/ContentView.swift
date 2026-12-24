@@ -94,6 +94,75 @@ private enum AppTab: Hashable {
     case today, bookings, receipts, money, clients
 }
 
+private extension UIImage.Orientation {
+    var forVision: CGImagePropertyOrientation {
+        switch self {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
+    }
+}
+
+// Finds the total and sales tax in the text of a receipt.
+private struct ReceiptText {
+    let rows: [String]
+
+    // Words and their amounts are often read as separate pieces, so join pieces at the same height.
+    static func rows(from pieces: [VNRecognizedTextObservation]) -> [String] {
+        var rows: [[VNRecognizedTextObservation]] = []
+        for piece in pieces.sorted(by: { $0.boundingBox.midY > $1.boundingBox.midY }) {
+            if let last = rows.last?.last,
+               abs(last.boundingBox.midY - piece.boundingBox.midY) < min(last.boundingBox.height, piece.boundingBox.height) * 0.6 {
+                rows[rows.count - 1].append(piece)
+            } else {
+                rows.append([piece])
+            }
+        }
+        return rows.map { row in
+            row.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+                .compactMap { $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespaces) }
+                .joined(separator: " ")
+        }.filter { !$0.isEmpty }
+    }
+
+    private func has(_ pattern: String, _ row: String) -> Bool {
+        row.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    // Every dollar amount in a row. Percentages like 10.25% don't count.
+    private func amounts(_ row: String) -> [Double] {
+        guard let regex = try? NSRegularExpression(pattern: "[0-9]+(,[0-9]{3})*\\.[0-9]{2}(?![0-9]|\\s?%)") else { return [] }
+        let text = row as NSString
+        return regex.matches(in: row, range: NSRange(location: 0, length: text.length)).compactMap {
+            Double(text.substring(with: $0.range).replacingOccurrences(of: ",", with: ""))
+        }
+    }
+
+    var total: Double? {
+        let named = rows.filter { has("\\btotal\\b", $0) && !has("sub\\s*-?\\s*total|tax|saving|discount", $0) }
+        return named.compactMap { amounts($0).last }.max() ?? rows.flatMap(amounts).max()
+    }
+
+    var tax: Double? {
+        let named = rows.filter {
+            has("\\btax\\b", $0) && !has("before tax|tax id|exempt|non-?\\s?tax|incl|sub\\s*-?\\s*total", $0)
+        }
+        let summary = named.filter { has("total (sales )?tax|tax total", $0) }.compactMap { amounts($0).last }.last
+        let lines = named.compactMap { amounts($0).last }
+        guard let tax = summary ?? (lines.isEmpty ? nil : lines.reduce(0, +)) else { return nil }
+        // More tax than the whole receipt means it was misread, so leave it blank.
+        if let total, tax >= total { return nil }
+        return tax
+    }
+}
+
 private struct ReceiptPage: Decodable {
     struct Item: Decodable {
         let id: String
@@ -540,39 +609,22 @@ struct ContentView: View {
         guard let cgImage = image.cgImage else { return }
         isOCRRunning = true
         defer { isOCRRunning = false }
+        await Task.yield() // lets the spinner appear first
 
-        let text: String = await withCheckedContinuation { continuation in
-            let request = VNRecognizeTextRequest { req, _ in
-                let lines = (req.results as? [VNRecognizedTextObservation])?
-                    .compactMap { $0.topCandidates(1).first?.string } ?? []
-                continuation.resume(returning: lines.joined(separator: "\n"))
-            }
-            request.recognitionLevel = .accurate
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            try? handler.perform([request])
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: image.imageOrientation.forVision, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            statusMessage = "Couldn't read the receipt: \(error.localizedDescription)"
+            return
         }
 
-        let lines = text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        if receiptVendor.isEmpty, let first = lines.first {
-            receiptVendor = String(first.prefix(40))
-        }
-        if receiptTotal.isEmpty {
-            let nsText = text as NSString
-            let pattern = "\\$?([0-9]+\\.[0-9]{2})"
-            let regex = try? NSRegularExpression(pattern: pattern)
-            let matches = regex?.matches(in: text, range: NSRange(location: 0, length: nsText.length)) ?? []
-            let amounts = matches.compactMap { match -> Double? in
-                guard match.numberOfRanges > 1 else { return nil }
-                let str = nsText.substring(with: match.range(at: 1))
-                return Double(str)
-            }
-            if let maxAmt = amounts.max() {
-                receiptTotal = String(format: "%.2f", maxAmt)
-            }
-        }
-        statusMessage = "OCR scanned \(lines.count) lines"
+        let receipt = ReceiptText(rows: ReceiptText.rows(from: request.results ?? []))
+        if receiptVendor.isEmpty, let vendor = receipt.rows.first { receiptVendor = String(vendor.prefix(40)) }
+        if receiptTotal.isEmpty, let total = receipt.total { receiptTotal = String(format: "%.2f", total) }
+        if receiptTax.isEmpty, let tax = receipt.tax { receiptTax = String(format: "%.2f", tax) }
     }
 
     private func normalizedBaseURL() -> String? {
