@@ -966,6 +966,7 @@ private struct DayStatus: Decodable {
     let hasCard: Bool
     let clientId: String?
     let consentSigned: Bool
+    let priceCents: Int?
 }
 
 private struct DayReply: Decodable {
@@ -991,11 +992,45 @@ private struct TodayTab: View {
         today.first { $0.startTime > Date().addingTimeInterval(-30 * 60) }
     }
 
+    // No-shows aren't expected to pay, so they're left out.
+    private var expectedStatuses: [DayStatus] {
+        today.filter { $0.absent != true }.compactMap { statuses[$0.uid] }
+    }
+
+    private var expected: Int? {
+        statuses.isEmpty && !today.isEmpty ? nil : expectedStatuses.reduce(0) { $0 + ($1.priceCents ?? 0) }
+    }
+
+    private var unpriced: Int {
+        expectedStatuses.filter { $0.priceCents == nil }.count
+    }
+
+    private func amount(_ cents: Int?) -> some View {
+        Text(cents.map { money($0) } ?? "–")
+            .font(.largeTitle.bold())
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section("Earned today") {
-                    Text(earned.map { money($0) } ?? "Not loaded").font(.largeTitle.bold())
+                Section {
+                    HStack(spacing: 16) {
+                        amount(expected)
+                        Divider()
+                        amount(earned)
+                    }
+                } header: {
+                    HStack(spacing: 32) {
+                        Text("Expected today").frame(maxWidth: .infinity, alignment: .leading)
+                        Text("Earned today").frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } footer: {
+                    if unpriced > 0 {
+                        Text("Expected leaves out \(unpriced) booking\(unpriced == 1 ? "" : "s") with no set price.")
+                    }
                 }
                 Section("Next client") {
                     if let next {
@@ -1059,7 +1094,7 @@ private struct TodayTab: View {
 
     private func load() async {
         let list: [[String: String]] = today.map {
-            ["uid": $0.uid, "name": $0.clientName ?? "", "email": $0.email ?? ""]
+            ["uid": $0.uid, "name": $0.clientName ?? "", "email": $0.email ?? "", "title": $0.title]
         }
         // Only ever replace what's on screen with a real answer, never with a blank one.
         if !list.isEmpty {
