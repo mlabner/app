@@ -1685,6 +1685,15 @@ private struct WebsiteEditor: View {
             withAnimation { result = "Not published. Check Settings." }
             return
         }
+        struct Reply: Decodable {
+            struct Cal: Decodable { let failed: [String] }
+            let cal: Cal?
+        }
+        let cal = (try? JSONDecoder().decode(Reply.self, from: Data(reply.body.utf8)))?.cal
+        if let problem = cal?.failed.first {
+            withAnimation { result = "Website published, but a Cal.com price didn't update. \(problem)" }
+            return
+        }
         withAnimation { result = "Published" }
         try? await Task.sleep(for: .seconds(3))
         if thisPublish == publishCount {
