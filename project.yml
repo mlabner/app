@@ -14,6 +14,7 @@ targets:
       properties:
         CFBundleDisplayName: Esthetics Admin
         NSCameraUsageDescription: Capture photos of supply and equipment receipts for tax logs.
+        NSFaceIDUsageDescription: Unlock client files
         NSPhotoLibraryUsageDescription: Select receipt photos to attach to tax logs.
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
