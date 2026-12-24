@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26 # Xcode 26, needed for Liquid Glass
     steps:
       - uses: actions/checkout@v4
 
