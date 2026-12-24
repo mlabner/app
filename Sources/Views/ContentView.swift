@@ -5,6 +5,16 @@ import Vision
 import UniformTypeIdentifiers
 import UIKit
 
+private extension Color {
+    static let brandBg = Color(red: 13 / 255, green: 13 / 255, blue: 15 / 255)             // #0D0D0F
+    static let brandSurface = Color(red: 21 / 255, green: 21 / 255, blue: 25 / 255)        // #151519
+    static let brandSurfaceElevated = Color(red: 28 / 255, green: 28 / 255, blue: 34 / 255) // #1C1C22
+    static let brandPink = Color(red: 244 / 255, green: 194 / 255, blue: 194 / 255)        // #F4C2C2
+    static let brandBorder = Color(red: 244 / 255, green: 194 / 255, blue: 194 / 255).opacity(0.20)
+    static let brandText = Color(red: 247 / 255, green: 245 / 255, blue: 242 / 255)        // #F7F5F2
+    static let brandMuted = Color(red: 184 / 255, green: 179 / 255, blue: 174 / 255)       // #B8B3AE
+}
+
 struct BookingItem: Identifiable, Decodable {
     let uid: String
     let title: String
@@ -70,6 +80,7 @@ struct ContentView: View {
     // Bookings state
     @State private var bookings: [BookingItem] = []
     @State private var selectedBookingUID = ""
+    @State private var noShowFeeDollars = ""
     @State private var matchBanner = "Tap Refresh Bookings to load today's schedule."
     @State private var isLoadingBookings = false
     @State private var isChargingNoShow = false
@@ -95,6 +106,7 @@ struct ContentView: View {
             BookingsTab(
                 bookings: $bookings,
                 selectedBookingUID: $selectedBookingUID,
+                noShowFeeDollars: $noShowFeeDollars,
                 matchBanner: matchBanner,
                 isLoadingBookings: isLoadingBookings,
                 isChargingNoShow: isChargingNoShow,
@@ -141,6 +153,7 @@ struct ContentView: View {
             )
             .tabItem { Label("Ops", systemImage: "gearshape") }
         }
+        .tint(.brandPink)
         .preferredColorScheme(.dark)
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
@@ -211,6 +224,9 @@ struct ContentView: View {
 
         if let match = candidates.first?.0 {
             selectedBookingUID = match.uid
+            if let priceCents = match.priceCents {
+                noShowFeeDollars = String(format: "%.2f", Double(priceCents) * 0.5 / 100.0)
+            }
             bookings = Array(items.prefix(5))
             let mins = Int(now.timeIntervalSince(match.startTime) / 60)
             matchBanner = "Auto-selected \(match.clientName ?? match.title) (\(mins)m past start) • UID: \(match.uid)"
@@ -220,6 +236,9 @@ struct ContentView: View {
             )
             bookings = recentFive
             selectedBookingUID = recentFive.first?.uid ?? ""
+            if let priceCents = recentFive.first?.priceCents {
+                noShowFeeDollars = String(format: "%.2f", Double(priceCents) * 0.5 / 100.0)
+            }
             matchBanner = "No booking 15–30m past start. Showing last 5 appointments."
         }
     }
@@ -232,7 +251,14 @@ struct ContentView: View {
         }
         isChargingNoShow = true
         defer { isChargingNoShow = false }
-        await callWorker(path: "/admin/no-show", method: "POST", body: ["bookingUid": selectedBookingUID])
+
+        var payload: [String: Any] = ["bookingUid": selectedBookingUID]
+        let cleanedFee = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let dollars = Double(cleanedFee), dollars > 0 {
+            payload["amountCents"] = Int((dollars * 100.0).rounded())
+        }
+
+        await callWorker(path: "/admin/no-show", method: "POST", body: payload)
     }
 
     private func saveReceipt() async {
@@ -446,6 +472,7 @@ private struct BookingsResponse: Decodable {
 private struct BookingsTab: View {
     @Binding var bookings: [BookingItem]
     @Binding var selectedBookingUID: String
+    @Binding var noShowFeeDollars: String
     let matchBanner: String
     let isLoadingBookings: Bool
     let isChargingNoShow: Bool
@@ -461,76 +488,100 @@ private struct BookingsTab: View {
                         HStack {
                             Text("No-Show Window (15–30m)")
                                 .font(.headline)
+                                .foregroundStyle(.brandText)
                             Spacer()
                             Button {
                                 onRefresh()
                             } label: {
                                 if isLoadingBookings {
-                                    ProgressView()
+                                    ProgressView().tint(.brandPink)
                                 } else {
                                     Label("Refresh", systemImage: "arrow.clockwise")
+                                        .foregroundStyle(.brandPink)
                                 }
                             }
                         }
                         Text(matchBanner)
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.brandMuted)
 
                         TextField("Selected Booking UID", text: $selectedBookingUID)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.body, design: .monospaced))
 
+                        TextField("50% Fee Override (USD, optional)", text: $noShowFeeDollars)
+                            .textFieldStyle(.roundedBorder)
+                            .keyboardType(.decimalPad)
+
                         Button(action: onChargeNoShow) {
                             HStack {
-                                if isChargingNoShow { ProgressView().tint(.white) }
+                                if isChargingNoShow { ProgressView().tint(.brandBg) }
                                 Text("Charge 50% No-Show Fee")
                                     .fontWeight(.semibold)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
+                            .foregroundStyle(.brandBg)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(.brandPink)
                         .disabled(selectedBookingUID.isEmpty || isChargingNoShow)
                     }
                     .padding()
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(Color.brandBorder, lineWidth: 1)
+                    )
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Recent Appointments")
                             .font(.headline)
+                            .foregroundStyle(.brandPink)
 
                         if bookings.isEmpty {
                             Text("No appointments loaded yet. Pull or tap Refresh.")
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.brandMuted)
                                 .padding()
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                                .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .stroke(Color.brandBorder, lineWidth: 1)
+                                )
                         } else {
                             ForEach(bookings) { item in
                                 Button {
                                     selectedBookingUID = item.uid
+                                    if let priceCents = item.priceCents {
+                                        noShowFeeDollars = String(format: "%.2f", Double(priceCents) * 0.5 / 100.0)
+                                    }
                                 } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(item.clientName ?? item.title)
                                                 .font(.body.weight(.semibold))
-                                                .foregroundStyle(.primary)
+                                                .foregroundStyle(.brandText)
                                             Text(item.startTime.formatted(date: .abbreviated, time: .shortened))
                                                 .font(.caption)
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(.brandMuted)
                                             Text(item.uid)
                                                 .font(.caption2.monospaced())
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(.brandMuted)
                                         }
                                         Spacer()
                                         if selectedBookingUID == item.uid {
                                             Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(.blue)
+                                                .foregroundStyle(.brandPink)
                                         }
                                     }
                                     .padding()
-                                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                                    .background(selectedBookingUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14)
+                                            .stroke(selectedBookingUID == item.uid ? Color.brandPink : Color.brandBorder, lineWidth: 1)
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -539,11 +590,12 @@ private struct BookingsTab: View {
 
                     Text(statusMessage)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.brandMuted)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Bookings")
         }
@@ -582,6 +634,7 @@ private struct ReceiptsTab: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Receipt Capture")
                             .font(.headline)
+                            .foregroundStyle(.brandText)
 
                         HStack(spacing: 12) {
                             Button {
@@ -591,15 +644,19 @@ private struct ReceiptsTab: View {
                                 Label("Take Photo", systemImage: "camera.fill")
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 12)
+                                    .foregroundStyle(.brandBg)
                             }
                             .buttonStyle(.borderedProminent)
+                            .tint(.brandPink)
 
                             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                                 Label("Photo Library", systemImage: "photo.on.rectangle")
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 12)
+                                    .foregroundStyle(.brandPink)
                             }
                             .buttonStyle(.bordered)
+                            .tint(.brandPink)
                         }
 
                         if let image = capturedPhoto {
@@ -623,13 +680,17 @@ private struct ReceiptsTab: View {
 
                         if isOCRRunning {
                             HStack(spacing: 8) {
-                                ProgressView()
-                                Text("Scanning receipt text…").font(.footnote).foregroundStyle(.secondary)
+                                ProgressView().tint(.brandPink)
+                                Text("Scanning receipt text…").font(.footnote).foregroundStyle(.brandMuted)
                             }
                         }
                     }
                     .padding()
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(Color.brandBorder, lineWidth: 1)
+                    )
 
                     VStack(alignment: .leading, spacing: 12) {
                         TextField("Vendor", text: $vendor)
@@ -651,8 +712,10 @@ private struct ReceiptsTab: View {
                             Text("Overhead").tag("overhead")
                         }
                         .pickerStyle(.menu)
+                        .tint(.brandPink)
 
                         Toggle("No sales tax charged (WA use-tax check)", isOn: $noTax)
+                            .tint(.brandPink)
 
                         Button {
                             focusedField = nil
@@ -660,47 +723,60 @@ private struct ReceiptsTab: View {
                             onSaveReceipt()
                         } label: {
                             HStack {
-                                if isSavingReceipt { ProgressView().tint(.white) }
+                                if isSavingReceipt { ProgressView().tint(.brandBg) }
                                 Text("Log Receipt")
                                     .fontWeight(.semibold)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
+                            .foregroundStyle(.brandBg)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(.brandPink)
                         .disabled(isSavingReceipt)
 
                         Text(statusMessage)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.brandMuted)
                     }
                     .padding()
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(Color.brandBorder, lineWidth: 1)
+                    )
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Logged Receipts (\(logs.count))")
                             .font(.headline)
+                            .foregroundStyle(.brandPink)
 
                         if logs.isEmpty {
                             Text("Logged entries will appear here after you tap Log Receipt.")
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.brandMuted)
                                 .padding()
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                                .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .stroke(Color.brandBorder, lineWidth: 1)
+                                )
                         } else {
                             ForEach(logs) { entry in
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack {
                                         Text(entry.vendor)
                                             .font(.body.weight(.semibold))
+                                            .foregroundStyle(.brandText)
                                         Spacer()
                                         Text("$\(entry.total)")
                                             .font(.body.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(.brandPink)
                                     }
                                     Text("\(entry.category.capitalized) • Tax $\(entry.taxPaid)\(entry.needsUseTaxReview ? " • WA Use-Tax Review" : "")\(entry.hasPhoto ? " • Photo" : "")")
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(.brandMuted)
                                     HStack {
                                         Text("\(entry.timestamp.formatted(date: .abbreviated, time: .shortened)) • HTTP \(entry.httpStatus)")
                                             .font(.caption2)
@@ -713,6 +789,7 @@ private struct ReceiptsTab: View {
                                                 .font(.caption.weight(.medium))
                                         }
                                         .buttonStyle(.bordered)
+                                        .tint(.brandPink)
 
                                         Button(role: .destructive) {
                                             onDeleteLog(entry)
@@ -724,7 +801,11 @@ private struct ReceiptsTab: View {
                                     }
                                 }
                                 .padding()
-                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                                .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .stroke(Color.brandBorder, lineWidth: 1)
+                                )
                             }
                         }
                     }
@@ -732,6 +813,7 @@ private struct ReceiptsTab: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .onTapGesture {
                 focusedField = nil
@@ -770,8 +852,10 @@ private struct ReceiptEditSheet: View {
                         Text("Overhead").tag("overhead")
                     }
                     Toggle("No sales tax charged (WA use-tax check)", isOn: $entry.needsUseTaxReview)
+                        .tint(.brandPink)
                 }
             }
+            .tint(.brandPink)
             .navigationTitle("Edit Receipt")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -806,6 +890,7 @@ private struct OpsTab: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Cloudflare Worker Connection")
                             .font(.headline)
+                            .foregroundStyle(.brandText)
 
                         TextField("Worker Base URL", text: $workerBaseURL)
                             .textFieldStyle(.roundedBorder)
@@ -815,44 +900,62 @@ private struct OpsTab: View {
                         SecureField("Paste Worker Admin Token", text: $tokenInput)
                             .textFieldStyle(.roundedBorder)
 
-                        Button("Save Token to Keychain", action: onSaveToken)
-                            .buttonStyle(.borderedProminent)
-                            .frame(maxWidth: .infinity)
+                        Button(action: onSaveToken) {
+                            Text("Save Token to Keychain")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .foregroundStyle(.brandBg)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.brandPink)
                     }
                     .padding()
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(Color.brandBorder, lineWidth: 1)
+                    )
 
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Website Update")
                             .font(.headline)
+                            .foregroundStyle(.brandText)
                         Text("Pick an updated index.html from Files or iCloud Drive to push directly to your website repo.")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.brandMuted)
 
                         Button {
                             showFileImporter = true
                         } label: {
                             HStack {
-                                if isUploadingIndex { ProgressView().tint(.white) }
+                                if isUploadingIndex { ProgressView().tint(.brandBg) }
                                 Label("Upload index.html to Website Repo", systemImage: "doc.badge.arrow.up")
                                     .fontWeight(.semibold)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
+                            .foregroundStyle(.brandBg)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(.brandPink)
                         .disabled(isUploadingIndex)
 
                         Text(statusMessage)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.brandMuted)
                     }
                     .padding()
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(Color.brandBorder, lineWidth: 1)
+                    )
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Ops")
             .fileImporter(
