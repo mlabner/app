@@ -230,6 +230,7 @@ struct ContentView: View {
             .tabItem { Label("Clients", systemImage: "person.2") }
             .tag(AppTab.clients)
         }
+        .shrinkingTabBar()
         .sheet(isPresented: $showSettings) { settingsScreen }
         .tint(.brandPink)
         .preferredColorScheme(.dark)
@@ -622,6 +623,41 @@ struct ContentView: View {
     }
 }
 
+// Liquid Glass on iOS 26 and later, the earlier look on older versions.
+private extension View {
+    @ViewBuilder func brandProminentButton() -> some View {
+        if #available(iOS 26, *) {
+            buttonStyle(.glassProminent)
+        } else {
+            buttonStyle(.borderedProminent)
+        }
+    }
+
+    @ViewBuilder func brandGlassButton() -> some View {
+        if #available(iOS 26, *) {
+            buttonStyle(.glass).controlSize(.large)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder func brandGlassRow() -> some View {
+        if #available(iOS 26, *) {
+            glassEffect(.regular.interactive(), in: .rect(cornerRadius: 26))
+        } else {
+            background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
+        }
+    }
+
+    @ViewBuilder func shrinkingTabBar() -> some View {
+        if #available(iOS 26, *) {
+            tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            self
+        }
+    }
+}
+
 // A separate window on top, so it also covers open sheets and keeps unsaved typing.
 @MainActor
 private enum AppLock {
@@ -658,6 +694,7 @@ private struct LockScreen: View {
             Button("Unlock with Face ID") { AppLock.unlock() }
                 .font(.headline)
                 .foregroundStyle(.brandPink)
+                .brandGlassButton()
         }
     }
 }
@@ -736,14 +773,14 @@ private struct BookingsTab: View {
                             .padding(.vertical, 14)
                             .foregroundStyle(.brandBg)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .brandProminentButton()
                         .tint(.brandPink)
                         .disabled(selectedBookingUID.isEmpty || isChargingNoShow)
                     }
                     .padding()
-                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16)
+                        RoundedRectangle(cornerRadius: 26)
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
 
@@ -962,7 +999,7 @@ private struct ConsentSigningView: View {
                         .padding(.vertical, 6)
                         .foregroundStyle(.brandBg)
                 }
-                .buttonStyle(.borderedProminent)
+                .brandProminentButton()
                 .disabled(saving || photos == nil || !hasSignature || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding()
@@ -1806,6 +1843,7 @@ private struct ScheduleSection: View {
             .pickerStyle(.segmented)
             DatePicker("Date", selection: $day, displayedComponents: .date)
             Button("Block days off") { showTimeOff = true }
+                .brandGlassButton()
 
             if visible.isEmpty {
                 Text("Nothing booked.").foregroundStyle(.brandMuted)
@@ -1838,7 +1876,7 @@ private struct ScheduleSection: View {
                     }
                 }
                 .padding()
-                .background(selectedUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
+                .background(selectedUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
             }
         }
         .tint(.brandPink)
@@ -2006,7 +2044,7 @@ private struct ReceiptsTab: View {
                                     .padding(.vertical, 12)
                                     .foregroundStyle(.brandBg)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .brandProminentButton()
                             .tint(.brandPink)
 
                             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
@@ -2046,9 +2084,9 @@ private struct ReceiptsTab: View {
                         }
                     }
                     .padding()
-                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16)
+                        RoundedRectangle(cornerRadius: 26)
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
 
@@ -2091,15 +2129,15 @@ private struct ReceiptsTab: View {
                             .padding(.vertical, 14)
                             .foregroundStyle(.brandBg)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .brandProminentButton()
                         .tint(.brandPink)
                         .disabled(isSavingReceipt)
 
                     }
                     .padding()
-                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16)
+                        RoundedRectangle(cornerRadius: 26)
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
 
@@ -2114,9 +2152,9 @@ private struct ReceiptsTab: View {
                                 .foregroundStyle(.brandMuted)
                                 .padding()
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
+                                .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 14)
+                                    RoundedRectangle(cornerRadius: 22)
                                         .stroke(Color.brandBorder, lineWidth: 1)
                                 )
                         } else {
@@ -2158,9 +2196,9 @@ private struct ReceiptsTab: View {
                                     }
                                 }
                                 .padding()
-                                .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
+                                .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 14)
+                                    RoundedRectangle(cornerRadius: 22)
                                         .stroke(Color.brandBorder, lineWidth: 1)
                                 )
                             }
@@ -2278,13 +2316,13 @@ private struct OpsTab: View {
                         Label("Edit website", systemImage: "globe")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
-                            .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                            .brandGlassRow()
                     }
                     Button { confirmQuestions = true } label: {
                         Label("Update Cal.com booking questions", systemImage: "list.clipboard")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
-                            .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                            .brandGlassRow()
                     }
                     .disabled(addingQuestions)
                     .confirmationDialog(
@@ -2318,13 +2356,13 @@ private struct OpsTab: View {
                                 .padding(.vertical, 6)
                                 .foregroundStyle(.brandBg)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .brandProminentButton()
                         .tint(.brandPink)
                     }
                     .padding()
-                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16)
+                        RoundedRectangle(cornerRadius: 26)
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
 
@@ -2348,7 +2386,7 @@ private struct OpsTab: View {
                             .padding(.vertical, 12)
                             .foregroundStyle(.brandBg)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .brandProminentButton()
                         .tint(.brandPink)
                         .disabled(isUploadingIndex)
 
@@ -2357,9 +2395,9 @@ private struct OpsTab: View {
                             .foregroundStyle(.brandMuted)
                     }
                     .padding()
-                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 16)
+                        RoundedRectangle(cornerRadius: 26)
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
                 }
