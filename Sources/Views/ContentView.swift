@@ -802,6 +802,8 @@ private struct ClientsTab: View {
             List(clients.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { ref in
                 Button(ref.name) { Task { await open(ref.id) } }
             }
+            .scrollContentBackground(.hidden)
+            .background(Color.brandBg.ignoresSafeArea())
             .overlay { if clients.isEmpty { Text(emptyText).foregroundStyle(.brandMuted).padding() } }
             .searchable(text: $search)
             .refreshable { await load() }
@@ -983,11 +985,13 @@ private struct TodayTab: View {
             .navigationTitle("Today")
             .toolbar { Button("Settings", systemImage: "gearshape", action: openSettings) }
             .refreshable {
-                await refresh()
-                await load()
+                // Its own task, because redrawing the list cancels the pull-to-refresh one.
+                await Task {
+                    await refresh()
+                    await load()
+                }.value
             }
             .task(id: today.map(\.uid)) { await load() }
-            .onAppear { Task { await load() } }
         }
     }
 
@@ -1012,13 +1016,16 @@ private struct TodayTab: View {
         let list: [[String: String]] = today.map {
             ["uid": $0.uid, "name": $0.clientName ?? "", "email": $0.email ?? ""]
         }
-        let day = await api("/admin/day", "POST", ["bookings": list])
-        if let reply = try? JSONDecoder().decode(DayReply.self, from: Data(day.body.utf8)) {
-            statuses = Dictionary(reply.results.map { ($0.uid, $0) }, uniquingKeysWith: { first, _ in first })
+        // Only ever replace what's on screen with a real answer, never with a blank one.
+        if !list.isEmpty {
+            let day = await api("/admin/day", "POST", ["bookings": list])
+            if let reply = try? JSONDecoder().decode(DayReply.self, from: Data(day.body.utf8)) {
+                for status in reply.results { statuses[status.uid] = status }
+            }
         }
         if let next, let id = statuses[next.uid]?.clientId {
             let reply = await api("/admin/clients/\(id)", "GET", nil)
-            notes = try? JSONDecoder().decode(Client.self, from: Data(reply.body.utf8))
+            if let client = try? JSONDecoder().decode(Client.self, from: Data(reply.body.utf8)) { notes = client }
         }
         let start = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
         let result = await api("/admin/money?since=\(start)", "GET", nil)
