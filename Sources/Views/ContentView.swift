@@ -261,6 +261,7 @@ struct ContentView: View {
                 onChargeNoShow: { Task { await chargeNoShow() } },
                 onAction: { path, body in Task { await runBookingAction(path, body) } },
                 loadSlots: { item, day in await openSlots(for: item, on: day) },
+                api: { path, method, body in await callWorker(path: path, method: method, body: body) },
                 openSettings: { showSettings = true }
             )
             .tabItem { Label("Bookings", systemImage: "calendar") }
@@ -772,6 +773,7 @@ private struct BookingsTab: View {
     let onChargeNoShow: () -> Void
     let onAction: (String, [String: Any]) -> Void
     let loadSlots: (BookingItem, Date) async -> [Date]?
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     let openSettings: () -> Void
 
     @State private var confirmCharge = false
@@ -841,7 +843,8 @@ private struct BookingsTab: View {
                         selectedUID: $selectedBookingUID,
                         fee: $noShowFeeDollars,
                         onAction: onAction,
-                        loadSlots: loadSlots
+                        loadSlots: loadSlots,
+                        api: api
                     )
 
                 }
@@ -1859,6 +1862,7 @@ private struct ScheduleSection: View {
     @Binding var fee: String
     let onAction: (String, [String: Any]) -> Void
     let loadSlots: (BookingItem, Date) async -> [Date]?
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
 
     @State private var day = Date()
     @State private var showWeek = false
@@ -1866,8 +1870,7 @@ private struct ScheduleSection: View {
     @State private var cancelling: BookingItem?
     @State private var marking: BookingItem?
     @State private var showTimeOff = false
-    @State private var offStart = Date()
-    @State private var offEnd = Date()
+    @State private var timeOff: [TimeOff] = []
 
     private var visible: [BookingItem] {
         let cal = Calendar.current
@@ -1880,11 +1883,16 @@ private struct ScheduleSection: View {
         "/admin/bookings/\(item.uid)/\(action)"
     }
 
-    private func isoDay(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: date)
+    // Days off that fall in the day or week on screen.
+    private var visibleTimeOff: [TimeOff] {
+        let range = Calendar.current.dateInterval(of: showWeek ? .weekOfYear : .day, for: day)
+        let first = isoDay(range?.start ?? day)
+        let last = isoDay(range?.end.addingTimeInterval(-1) ?? day)
+        return timeOff.filter { $0.firstDay <= last && $0.lastDay >= first }
+    }
+
+    private func loadTimeOff() async {
+        if let entries = await TimeOff.load(api) { timeOff = entries }
     }
 
     var body: some View {
@@ -1895,9 +1903,12 @@ private struct ScheduleSection: View {
             }
             .pickerStyle(.segmented)
             DatePicker("Date", selection: $day, displayedComponents: .date)
-            Button("Block days off") { showTimeOff = true }
+            Button("Days off") { showTimeOff = true }
                 .brandGlassButton()
 
+            ForEach(visibleTimeOff) { entry in
+                Label("Day off: \(entry.label)", systemImage: "moon.zzz").foregroundStyle(.brandPink)
+            }
             if visible.isEmpty {
                 Text("Nothing booked.").foregroundStyle(.brandMuted)
             }
@@ -1933,6 +1944,7 @@ private struct ScheduleSection: View {
             }
         }
         .tint(.brandPink)
+        .task { await loadTimeOff() }
         .alert("Cancel this booking?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }), presenting: cancelling) { item in
             Button("Cancel booking", role: .destructive) { onAction(path(item, "cancel"), [:]) }
             Button("Keep it", role: .cancel) {}
@@ -1950,26 +1962,178 @@ private struct ScheduleSection: View {
                 onAction(path(item, "reschedule"), ["start": slot.ISO8601Format()])
             }
         }
-        .sheet(isPresented: $showTimeOff) {
-            NavigationStack {
-                Form {
-                    DatePicker("First day off", selection: $offStart, displayedComponents: .date)
-                    DatePicker("Last day off", selection: $offEnd, in: offStart..., displayedComponents: .date)
-                }
-                .navigationTitle("Block days off")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("Close") { showTimeOff = false } }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Block days") {
-                            onAction("/admin/time-off", [
-                                "start": isoDay(offStart) + "T00:00:00.000Z",
-                                "end": isoDay(max(offStart, offEnd)) + "T23:59:59.999Z"
-                            ])
-                            showTimeOff = false
+        .sheet(isPresented: $showTimeOff, onDismiss: { Task { await loadTimeOff() } }) {
+            TimeOffSheet(bookings: bookings, api: api)
+        }
+    }
+}
+
+private func isoDay(_ date: Date) -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd"
+    return f.string(from: date)
+}
+
+private struct TimeOff: Decodable, Identifiable, Hashable {
+    let id: Int
+    let start: String
+    let end: String
+
+    // Cal.com stores whole days, so only the date part matters.
+    var firstDay: String { String(start.prefix(10)) }
+    var lastDay: String { String(end.prefix(10)) }
+
+    static func date(_ day: String) -> Date {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: day) ?? Date()
+    }
+
+    var label: String {
+        let style = Date.FormatStyle.dateTime.weekday().month().day()
+        let first = TimeOff.date(firstDay).formatted(style)
+        return firstDay == lastDay ? first : "\(first) to \(TimeOff.date(lastDay).formatted(style))"
+    }
+
+    // nil means it couldn't load, which is different from having no days off.
+    @MainActor
+    static func load(_ api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)) async -> [TimeOff]? {
+        struct Reply: Decodable { let entries: [TimeOff] }
+        let reply = await api("/admin/time-off", "GET", nil)
+        guard reply.status == 200 else { return nil }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(reply.body.utf8)))?.entries
+    }
+}
+
+private struct TimeOffSheet: View {
+    let bookings: [BookingItem]
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var entries: [TimeOff] = []
+    @State private var message = "Loading..."
+    @State private var failed = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if entries.isEmpty { Text(message).foregroundStyle(.brandMuted) }
+                    ForEach(entries) { entry in
+                        NavigationLink(entry.label) {
+                            TimeOffEditor(entry: entry, bookings: bookings, api: api) { await load() }
+                        }
+                        .swipeActions(allowsFullSwipe: false) {
+                            Button("Unblock", role: .destructive) { Task { await remove(entry) } }
                         }
                     }
+                } header: {
+                    Text("Blocked days")
+                } footer: {
+                    if !entries.isEmpty { Text("Tap to change the dates, or swipe left to unblock.") }
+                }
+                NavigationLink("Block more days") {
+                    TimeOffEditor(entry: nil, bookings: bookings, api: api) { await load() }
                 }
             }
+            .navigationTitle("Days off")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+            }
+            .task { await load() }
+            .alert("Still blocked", isPresented: $failed) {
+                Button("OK") {}
+            } message: {
+                Text("That didn't go through. Check Settings for the reason.")
+            }
+        }
+        .tint(.brandPink)
+    }
+
+    private func load() async {
+        if let loaded = await TimeOff.load(api) {
+            entries = loaded
+            message = "No days blocked."
+        } else if !Task.isCancelled {
+            message = "Days off aren't loading. Details are in Settings."
+        }
+    }
+
+    private func remove(_ entry: TimeOff) async {
+        if await api("/admin/time-off/\(entry.id)", "DELETE", nil).status == 200 {
+            entries.removeAll { $0.id == entry.id }
+        } else {
+            failed = true
+        }
+    }
+}
+
+private struct TimeOffEditor: View {
+    let entry: TimeOff?
+    let bookings: [BookingItem]
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let onSaved: @MainActor () async -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var first = Date()
+    @State private var last = Date()
+    @State private var ready = false
+    @State private var saving = false
+    @State private var failed = false
+
+    private var booked: Int {
+        bookings.filter { (isoDay(first)...isoDay(max(first, last))).contains(isoDay($0.startTime)) }.count
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                DatePicker("First day off", selection: $first, displayedComponents: .date)
+                DatePicker("Last day off", selection: $last, in: first..., displayedComponents: .date)
+            } footer: {
+                if booked > 0 {
+                    Text("You have \(booked) booking\(booked == 1 ? "" : "s") on these days. Blocking doesn't cancel \(booked == 1 ? "it" : "them").")
+                }
+            }
+        }
+        .navigationTitle(entry == nil ? "Block days" : "Change days off")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") { Task { await save() } }.disabled(saving)
+            }
+        }
+        .onAppear {
+            guard !ready else { return }
+            ready = true
+            if let entry {
+                first = TimeOff.date(entry.firstDay)
+                last = TimeOff.date(entry.lastDay)
+            }
+        }
+        .onChange(of: first) { _, day in if last < day { last = day } }
+        .alert("Not saved", isPresented: $failed) {
+            Button("OK") {}
+        } message: {
+            Text("Check Settings for the reason.")
+        }
+    }
+
+    private func save() async {
+        saving = true
+        defer { saving = false }
+        let body = [
+            "start": isoDay(first) + "T00:00:00.000Z",
+            "end": isoDay(max(first, last)) + "T23:59:59.999Z"
+        ]
+        let path = entry.map { "/admin/time-off/\($0.id)" } ?? "/admin/time-off"
+        if await api(path, entry == nil ? "POST" : "PATCH", body).status == 200 {
+            await onSaved()
+            dismiss()
+        } else {
+            failed = true
         }
     }
 }
