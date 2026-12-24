@@ -1,6 +1,6 @@
 name: EstheticsAdmin
 options:
-  bundleIdPrefix: com.example
+  bundleIdPrefix: Miquel
   deploymentTarget:
     iOS: "17.0"
 targets:
@@ -21,7 +21,7 @@ targets:
           - UIInterfaceOrientationPortrait
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.EstheticsAdmin
+        PRODUCT_BUNDLE_IDENTIFIER: Miquel.EstheticsAdmin
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "6.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
