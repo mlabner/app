@@ -91,6 +91,7 @@ private struct ReceiptSaveResponse: Decodable {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("workerBaseURL") private var workerBaseURL = "https://estheticsbymiquel.cb4vzq9scc.workers.dev"
     @State private var tokenInput = ""
     @State private var statusMessage = "Ready"
@@ -195,6 +196,14 @@ struct ContentView: View {
         }
         .tint(.brandPink)
         .preferredColorScheme(.dark)
+        .task {
+            AppLock.lock()
+            AppLock.unlock()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { AppLock.lock() }
+            if phase == .active && AppLock.promptOnReturn { AppLock.unlock() }
+        }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
             Task {
@@ -518,6 +527,46 @@ struct ContentView: View {
     }
 }
 
+// A separate window on top, so it also covers open sheets and keeps unsaved typing.
+@MainActor
+private enum AppLock {
+    static var window: UIWindow?
+    static var promptOnReturn = false
+
+    static func lock() {
+        promptOnReturn = true
+        guard window == nil,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let cover = UIWindow(windowScene: scene)
+        cover.windowLevel = .alert + 1
+        cover.rootViewController = UIHostingController(rootView: LockScreen())
+        cover.makeKeyAndVisible()
+        window = cover
+    }
+
+    static func unlock() {
+        promptOnReturn = false
+        LAContext().evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "Open Esthetics Admin") { @Sendable ok, _ in
+            guard ok else { return }
+            Task { @MainActor in
+                window?.isHidden = true
+                window = nil
+            }
+        }
+    }
+}
+
+private struct LockScreen: View {
+    var body: some View {
+        ZStack {
+            Color.brandBg.ignoresSafeArea()
+            Button("Unlock with Face ID") { AppLock.unlock() }
+                .font(.headline)
+                .foregroundStyle(.brandPink)
+        }
+    }
+}
+
 @MainActor
 private func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -646,44 +695,23 @@ private struct ClientRef: Decodable, Identifiable {
 private struct ClientsTab: View {
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
 
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var unlocked = false
     @State private var clients: [ClientRef] = []
     @State private var search = ""
     @State private var editing: Client?
 
     var body: some View {
         NavigationStack {
-            Group {
-                if unlocked {
-                    List(clients.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { ref in
-                        Button(ref.name) { Task { await open(ref.id) } }
-                    }
-                    .searchable(text: $search)
-                    .refreshable { await load() }
-                    .toolbar { Button("Add client", systemImage: "plus") { editing = Client() } }
-                    .task { await load() }
-                } else {
-                    Button("Unlock client files") { unlock() }
-                }
+            List(clients.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { ref in
+                Button(ref.name) { Task { await open(ref.id) } }
             }
+            .searchable(text: $search)
+            .refreshable { await load() }
+            .toolbar { Button("Add client", systemImage: "plus") { editing = Client() } }
+            .task { await load() }
             .navigationTitle("Clients")
             .sheet(item: $editing) { client in
                 ClientSheet(client: client, save: save, delete: remove)
             }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background {
-                unlocked = false
-                editing = nil
-                clients = []
-            }
-        }
-    }
-
-    private func unlock() {
-        LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Open client files") { @Sendable ok, _ in
-            Task { @MainActor in unlocked = ok }
         }
     }
 
@@ -797,7 +825,6 @@ private struct TodayTab<Settings: View>: View {
     let refresh: @MainActor () async -> Void
     let settings: Settings
 
-    @Environment(\.scenePhase) private var scenePhase
     @State private var statuses: [String: DayStatus] = [:]
     @State private var earned: Int?
     @State private var notes: Client?
@@ -825,15 +852,11 @@ private struct TodayTab<Settings: View>: View {
                         Text(next.title).foregroundStyle(.brandMuted)
                         if let status = statuses[next.uid] {
                             flags(status)
-                            if let id = status.clientId {
-                                if let notes, notes.id == id {
-                                    line("Allergies", notes.allergies)
-                                    line("Medications", notes.medications)
-                                    line("Service notes", notes.serviceNotes)
-                                    line("Last visit", notes.visits.first ?? "")
-                                } else {
-                                    Button("Show client notes") { unlock(id) }
-                                }
+                            if let notes, notes.id == status.clientId {
+                                line("Allergies", notes.allergies)
+                                line("Medications", notes.medications)
+                                line("Service notes", notes.serviceNotes)
+                                line("Last visit", notes.visits.first ?? "")
                             }
                         }
                     } else {
@@ -862,9 +885,6 @@ private struct TodayTab<Settings: View>: View {
             .task(id: today.map(\.uid)) { await load() }
             .onAppear { Task { await load() } }
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background { notes = nil }
-        }
     }
 
     @ViewBuilder private func flags(_ status: DayStatus) -> some View {
@@ -884,16 +904,6 @@ private struct TodayTab<Settings: View>: View {
         LabeledContent(label, value: value.isEmpty ? "None noted" : value)
     }
 
-    private func unlock(_ id: String) {
-        LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Open client notes") { @Sendable ok, _ in
-            guard ok else { return }
-            Task { @MainActor in
-                let reply = await api("/admin/clients/\(id)", "GET", nil)
-                notes = try? JSONDecoder().decode(Client.self, from: Data(reply.body.utf8))
-            }
-        }
-    }
-
     private func load() async {
         let list: [[String: String]] = today.map {
             ["uid": $0.uid, "name": $0.clientName ?? "", "email": $0.email ?? ""]
@@ -902,6 +912,10 @@ private struct TodayTab<Settings: View>: View {
         struct Reply: Decodable { let results: [DayStatus] }
         if let reply = try? JSONDecoder().decode(Reply.self, from: Data(day.body.utf8)) {
             statuses = Dictionary(reply.results.map { ($0.uid, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        if let next, let id = statuses[next.uid]?.clientId {
+            let reply = await api("/admin/clients/\(id)", "GET", nil)
+            notes = try? JSONDecoder().decode(Client.self, from: Data(reply.body.utf8))
         }
         let start = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
         let result = await api("/admin/money?since=\(start)", "GET", nil)
