@@ -34,16 +34,18 @@ struct BookingItem: Identifiable, Decodable {
     let priceCents: Int?
     let email: String?
     let absent: Bool?
+    let eventTypeId: Int?
 
     var id: String { uid }
 
     enum CodingKeys: String, CodingKey {
-        case uid, title, clientName, startTime, priceCents, email, absent
+        case uid, title, clientName, startTime, priceCents, email, absent, eventTypeId
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         uid = try c.decode(String.self, forKey: .uid)
+        eventTypeId = try c.decodeIfPresent(Int.self, forKey: .eventTypeId)
         email = try c.decodeIfPresent(String.self, forKey: .email)
         absent = try c.decodeIfPresent(Bool.self, forKey: .absent)
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Appointment"
@@ -128,7 +130,8 @@ struct ContentView: View {
                 statusMessage: statusMessage,
                 onRefresh: { Task { await loadBookings() } },
                 onChargeNoShow: { Task { await chargeNoShow() } },
-                onAction: { path, body in Task { await runBookingAction(path, body) } }
+                onAction: { path, body in Task { await runBookingAction(path, body) } },
+                loadSlots: { item, day in await openSlots(for: item, on: day) }
             )
             .tabItem { Label("Bookings", systemImage: "calendar") }
 
@@ -151,6 +154,11 @@ struct ContentView: View {
                 onDeleteLog: { entry in Task { await deleteReceiptLog(entry) } }
             )
             .tabItem { Label("Receipts", systemImage: "doc.text.viewfinder") }
+
+            MoneyTab(receipts: receiptLogs) { path, method, body in
+                await callWorker(path: path, method: method, body: body)
+            }
+            .tabItem { Label("Money", systemImage: "dollarsign.circle") }
 
             OpsTab(
                 workerBaseURL: $workerBaseURL,
@@ -254,7 +262,24 @@ struct ContentView: View {
     private func runBookingAction(_ path: String, _ body: [String: Any]) async {
         let result = await callWorker(path: path, method: "POST", body: body)
         await loadBookings()
-        statusMessage = (200...299).contains(result.status) ? "Done" : "Didn't work: \(result.body)"
+        statusMessage = (200...299).contains(result.status) ? "Done" : "Didn't work (HTTP \(result.status)) \(result.body)"
+    }
+
+    private func openSlots(for item: BookingItem, on day: Date) async -> [Date]? {
+        guard let eventTypeId = item.eventTypeId else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        let path = "/admin/slots?eventTypeId=\(eventTypeId)&uid=\(item.uid)&date=\(f.string(from: day))&timeZone=\(TimeZone.current.identifier)"
+        let result = await callWorker(path: path, method: "GET", body: nil)
+        guard result.status == 200,
+              let json = try? JSONSerialization.jsonObject(with: Data(result.body.utf8)) as? [String: Any],
+              let slots = json["slots"] as? [String] else { return nil }
+        statusMessage = "Ready"
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        return slots.compactMap { parser.date(from: $0) ?? plain.date(from: $0) }
     }
 
     private func chargeNoShow() async {
@@ -437,7 +462,10 @@ struct ContentView: View {
     private func normalizedBaseURL() -> String? {
         let trimmed = workerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        // Keep only https://host, so a pasted path (like /api/stripe-webhook) can't break requests.
+        guard let parts = URLComponents(string: trimmed), parts.scheme == "https",
+              let host = parts.host else { return nil }
+        return "https://" + host
     }
 
     @discardableResult
@@ -494,6 +522,7 @@ private struct BookingsTab: View {
     let onRefresh: () -> Void
     let onChargeNoShow: () -> Void
     let onAction: (String, [String: Any]) -> Void
+    let loadSlots: (BookingItem, Date) async -> [Date]?
 
     @State private var confirmCharge = false
 
@@ -561,7 +590,8 @@ private struct BookingsTab: View {
                         bookings: bookings,
                         selectedUID: $selectedBookingUID,
                         fee: $noShowFeeDollars,
-                        onAction: onAction
+                        onAction: onAction,
+                        loadSlots: loadSlots
                     )
 
                     Text(statusMessage)
@@ -582,16 +612,173 @@ private struct BookingsTab: View {
     }
 }
 
+private struct MoneySummary: Decodable {
+    struct Payout: Decodable, Identifiable { let id: String; let cents: Int; let status: String; let date: Double }
+    struct Payment: Decodable, Identifiable { let id: String; let cents: Int; let refundedCents: Int; let date: Double; let label: String }
+    struct Income: Decodable, Identifiable { let id: String; let cents: Int; let method: String; let note: String; let date: Double }
+    let availableCents: Int
+    let pendingCents: Int
+    let stripeCents: Int
+    let incomplete: Bool
+    let payouts: [Payout]
+    let payments: [Payment]
+    var income: [Income]
+}
+
+private func money(_ cents: Int) -> String {
+    (Double(cents) / 100).formatted(.currency(code: "USD"))
+}
+
+private func shortDate(_ seconds: Double) -> String {
+    Date(timeIntervalSince1970: seconds).formatted(date: .abbreviated, time: .omitted)
+}
+
+private struct MoneyTab: View {
+    let receipts: [ReceiptLogEntry]
+    let api: (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var summary: MoneySummary?
+    @State private var message = ""
+    @State private var busy = false
+    @State private var amount = ""
+    @State private var method = "Cash"
+    @State private var note = ""
+    @State private var refunding: MoneySummary.Payment?
+    @State private var refundAmount = ""
+
+    private var expenseCents: Int {
+        receipts
+            .filter { Calendar.current.isDate($0.timestamp, equalTo: Date(), toGranularity: .year) }
+            .compactMap { Double($0.total.replacingOccurrences(of: ",", with: "")) }
+            .reduce(0) { $0 + Int(($1 * 100).rounded()) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !message.isEmpty { Text(message).foregroundStyle(.orange) }
+                if let s = summary {
+                    let other = s.income.reduce(0) { $0 + $1.cents }
+                    Section("This year") {
+                        LabeledContent("Stripe, after refunds", value: money(s.stripeCents))
+                        LabeledContent("Cash, Venmo, other", value: money(other))
+                        LabeledContent("Expenses (receipts)", value: money(expenseCents))
+                        LabeledContent("Left, before fees and taxes", value: money(s.stripeCents + other - expenseCents))
+                        if s.incomplete { Text("Stripe total is partial: too many payments to load.") }
+                    }
+                    Section("Stripe balance") {
+                        LabeledContent("Available", value: money(s.availableCents))
+                        LabeledContent("On the way", value: money(s.pendingCents))
+                        ForEach(s.payouts) { p in
+                            LabeledContent("Payout \(shortDate(p.date)), \(p.status.replacingOccurrences(of: "_", with: " "))", value: money(p.cents))
+                        }
+                    }
+                }
+                Section("Log cash or Venmo") {
+                    TextField("Amount (USD)", text: $amount).keyboardType(.decimalPad)
+                    Picker("Paid by", selection: $method) {
+                        ForEach(["Cash", "Venmo", "Other"], id: \.self) { Text($0) }
+                    }
+                    TextField("Note (optional)", text: $note)
+                    Button("Save payment") { Task { await addIncome() } }
+                        .disabled(busy || Double(amount) == nil)
+                }
+                if let s = summary {
+                    Section("Cash and Venmo (swipe to delete)") {
+                        ForEach(s.income) { i in
+                            LabeledContent("\(i.method) \(shortDate(i.date)) \(i.note)", value: money(i.cents))
+                                .swipeActions {
+                                    Button("Delete", role: .destructive) { Task { await removeIncome(i.id) } }
+                                }
+                        }
+                    }
+                    Section("Recent Stripe payments (tap to refund)") {
+                        ForEach(s.payments) { p in
+                            Button {
+                                refundAmount = String(format: "%.2f", Double(p.cents - p.refundedCents) / 100)
+                                refunding = p
+                            } label: {
+                                LabeledContent("\(p.label), \(shortDate(p.date))") {
+                                    Text(p.refundedCents > 0 ? "\(money(p.cents)), refunded \(money(p.refundedCents))" : money(p.cents))
+                                }
+                            }
+                            .foregroundStyle(.brandText)
+                            .disabled(p.refundedCents >= p.cents || busy)
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color.brandBg.ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Money")
+            .refreshable { await load() }
+            .task { await load() }
+            .alert("Refund payment?", isPresented: Binding(get: { refunding != nil }, set: { if !$0 { refunding = nil } }), presenting: refunding) { p in
+                TextField("Amount", text: $refundAmount).keyboardType(.decimalPad)
+                Button("Refund", role: .destructive) { Task { await refund(p) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { p in
+                Text("\(p.label). Refunds can't be undone.")
+            }
+        }
+    }
+
+    private func load() async {
+        let start = Calendar.current.dateInterval(of: .year, for: Date())?.start ?? Date()
+        let result = await api("/admin/money?since=\(Int(start.timeIntervalSince1970))", "GET", nil)
+        if result.status == 200,
+           let decoded = try? JSONDecoder().decode(MoneySummary.self, from: Data(result.body.utf8)) {
+            summary = decoded
+            message = ""
+        } else {
+            message = "Couldn't load money (HTTP \(result.status)) \(result.body)"
+        }
+    }
+
+    private func addIncome() async {
+        guard let dollars = Double(amount), dollars > 0 else { return }
+        busy = true
+        defer { busy = false }
+        let result = await api("/admin/income", "POST", ["amountCents": Int((dollars * 100).rounded()), "method": method, "note": note])
+        guard result.status == 201 else { message = "Not saved (HTTP \(result.status)) \(result.body)"; return }
+        amount = ""
+        note = ""
+        // The saved list can lag by about a minute, so show the new entry right away.
+        struct Saved: Decodable { let entry: MoneySummary.Income }
+        if let saved = try? JSONDecoder().decode(Saved.self, from: Data(result.body.utf8)) {
+            summary?.income.insert(saved.entry, at: 0)
+        }
+    }
+
+    private func removeIncome(_ id: String) async {
+        let result = await api("/admin/income/\(id)", "DELETE", nil)
+        if result.status == 200 { summary?.income.removeAll { $0.id == id } }
+    }
+
+    private func refund(_ p: MoneySummary.Payment) async {
+        guard let dollars = Double(refundAmount), dollars > 0 else { message = "Enter a refund amount"; return }
+        busy = true
+        defer { busy = false }
+        let result = await api("/admin/refunds", "POST", ["chargeId": p.id, "amountCents": Int((dollars * 100).rounded()), "refundedCents": p.refundedCents])
+        if result.status == 200 {
+            await load()
+        } else {
+            message = "Refund failed (HTTP \(result.status)) \(result.body)"
+        }
+    }
+}
+
 private struct ScheduleSection: View {
     let bookings: [BookingItem]
     @Binding var selectedUID: String
     @Binding var fee: String
     let onAction: (String, [String: Any]) -> Void
+    let loadSlots: (BookingItem, Date) async -> [Date]?
 
     @State private var day = Date()
     @State private var showWeek = false
     @State private var moving: BookingItem?
-    @State private var newTime = Date()
     @State private var cancelling: BookingItem?
     @State private var marking: BookingItem?
     @State private var showTimeOff = false
@@ -647,7 +834,7 @@ private struct ScheduleSection: View {
                     .buttonStyle(.plain)
 
                     Menu {
-                        Button("Reschedule") { newTime = item.startTime; moving = item }
+                        Button("Reschedule") { moving = item }
                         if item.startTime < Date() && item.email != nil {
                             Button("Mark as no-show") { marking = item }
                         }
@@ -674,21 +861,8 @@ private struct ScheduleSection: View {
             Text("This does not charge the card.")
         }
         .sheet(item: $moving) { item in
-            NavigationStack {
-                Form {
-                    DatePicker("New time", selection: $newTime, in: Date()...)
-                }
-                .navigationTitle("Reschedule")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("Close") { moving = nil } }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Move booking") {
-                            let whole = Date(timeIntervalSince1970: (newTime.timeIntervalSince1970 / 60).rounded(.down) * 60)
-                            onAction(path(item, "reschedule"), ["start": whole.ISO8601Format()])
-                            moving = nil
-                        }
-                    }
-                }
+            SlotPickerSheet(item: item, loadSlots: loadSlots) { slot in
+                onAction(path(item, "reschedule"), ["start": slot.ISO8601Format()])
             }
         }
         .sheet(isPresented: $showTimeOff) {
@@ -709,6 +883,52 @@ private struct ScheduleSection: View {
                             showTimeOff = false
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+private struct SlotPickerSheet: View {
+    let item: BookingItem
+    let loadSlots: (BookingItem, Date) async -> [Date]?
+    let onPick: (Date) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var day = Date()
+    @State private var slots: [Date]?
+    @State private var loading = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                DatePicker("Date", selection: $day, in: Date()..., displayedComponents: .date)
+                Section("Open times") {
+                    if loading {
+                        ProgressView()
+                    } else if let slots {
+                        if slots.isEmpty { Text("No open times this day. Try another date.") }
+                        ForEach(slots, id: \.self) { slot in
+                            Button(slot.formatted(date: .omitted, time: .shortened)) {
+                                onPick(slot)
+                                dismiss()
+                            }
+                        }
+                    } else {
+                        Text("Couldn't load open times. Close and tap Refresh, then try again.")
+                    }
+                }
+            }
+            .navigationTitle("Reschedule")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+            }
+            .task(id: day) {
+                loading = true
+                let result = await loadSlots(item, day)
+                if !Task.isCancelled {
+                    slots = result
+                    loading = false
                 }
             }
         }
