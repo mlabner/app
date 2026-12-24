@@ -13,8 +13,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Homebrew compiles this from scratch on Intel Macs (12+ minutes), so use the
+      # project's own ready-made download and only fall back to Homebrew if that fails.
       - name: Install XcodeGen
-        run: brew install xcodegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download 2.45.0 -R yonaskolb/XcodeGen -p xcodegen.zip -D "$RUNNER_TEMP" \
+            && unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP" \
+            && "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version; then
+            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Ready-made XcodeGen didn't work, compiling with Homebrew"
+            brew install xcodegen
+          fi
 
       - name: Generate Xcode project
         run: xcodegen generate
