@@ -32,16 +32,20 @@ struct BookingItem: Identifiable, Decodable {
     let clientName: String?
     let startTime: Date
     let priceCents: Int?
+    let email: String?
+    let absent: Bool?
 
     var id: String { uid }
 
     enum CodingKeys: String, CodingKey {
-        case uid, title, clientName, startTime, priceCents
+        case uid, title, clientName, startTime, priceCents, email, absent
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         uid = try c.decode(String.self, forKey: .uid)
+        email = try c.decodeIfPresent(String.self, forKey: .email)
+        absent = try c.decodeIfPresent(Bool.self, forKey: .absent)
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Appointment"
         clientName = try c.decodeIfPresent(String.self, forKey: .clientName)
         priceCents = try c.decodeIfPresent(Int.self, forKey: .priceCents)
@@ -84,7 +88,7 @@ private struct ReceiptSaveResponse: Decodable {
 }
 
 struct ContentView: View {
-    @AppStorage("workerBaseURL") private var workerBaseURL = "https://super-cloud-fdb5.cb4vzq9scc.workers.dev"
+    @AppStorage("workerBaseURL") private var workerBaseURL = "https://estheticsbymiquel.cb4vzq9scc.workers.dev"
     @State private var tokenInput = ""
     @State private var statusMessage = "Ready"
 
@@ -123,7 +127,8 @@ struct ContentView: View {
                 isChargingNoShow: isChargingNoShow,
                 statusMessage: statusMessage,
                 onRefresh: { Task { await loadBookings() } },
-                onChargeNoShow: { Task { await chargeNoShow() } }
+                onChargeNoShow: { Task { await chargeNoShow() } },
+                onAction: { path, body in Task { await runBookingAction(path, body) } }
             )
             .tabItem { Label("Bookings", systemImage: "calendar") }
 
@@ -195,7 +200,7 @@ struct ContentView: View {
         isLoadingBookings = true
         defer { isLoadingBookings = false }
 
-        guard let url = URL(string: base + "/admin/bookings/recent?limit=20") else { return }
+        guard let url = URL(string: base + "/admin/bookings/recent?limit=100") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         if let token = KeychainStore.load(), !token.isEmpty {
@@ -233,12 +238,7 @@ struct ContentView: View {
             }
             .sorted { $0.1 < $1.1 }
 
-        // Today and upcoming, soonest first.
-        let startOfToday = cal.startOfDay(for: now)
-        let upcoming = items
-            .filter { $0.startTime >= startOfToday }
-            .sorted { $0.startTime < $1.startTime }
-        bookings = Array(upcoming.prefix(20))
+        bookings = items.sorted { $0.startTime < $1.startTime }
 
         let match = candidates.first?.0
         selectedBookingUID = match?.uid ?? ""
@@ -249,6 +249,12 @@ struct ContentView: View {
         } else {
             matchBanner = "No one is 15–30m late. Tap an appointment to select it."
         }
+    }
+
+    private func runBookingAction(_ path: String, _ body: [String: Any]) async {
+        let result = await callWorker(path: path, method: "POST", body: body)
+        await loadBookings()
+        statusMessage = (200...299).contains(result.status) ? "Done" : "Didn't work: \(result.body)"
     }
 
     private func chargeNoShow() async {
@@ -487,6 +493,7 @@ private struct BookingsTab: View {
     let statusMessage: String
     let onRefresh: () -> Void
     let onChargeNoShow: () -> Void
+    let onAction: (String, [String: Any]) -> Void
 
     @State private var confirmCharge = false
 
@@ -550,58 +557,12 @@ private struct BookingsTab: View {
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Today & Upcoming")
-                            .font(.headline)
-                            .foregroundStyle(.brandPink)
-
-                        if bookings.isEmpty {
-                            Text("No appointments loaded yet. Pull or tap Refresh.")
-                                .font(.subheadline)
-                                .foregroundStyle(.brandMuted)
-                                .padding()
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14)
-                                        .stroke(Color.brandBorder, lineWidth: 1)
-                                )
-                        } else {
-                            ForEach(bookings) { item in
-                                Button {
-                                    selectedBookingUID = item.uid
-                                    // Always reset, so one client's fee never carries to another.
-                                    noShowFeeDollars = item.priceCents.map { String(format: "%.2f", Double($0) * 0.5 / 100.0) } ?? ""
-                                } label: {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(item.clientName ?? item.title)
-                                                .font(.body.weight(.semibold))
-                                                .foregroundStyle(.brandText)
-                                            Text(item.startTime.formatted(date: .abbreviated, time: .shortened))
-                                                .font(.caption)
-                                                .foregroundStyle(.brandMuted)
-                                            Text(item.uid)
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(.brandMuted)
-                                        }
-                                        Spacer()
-                                        if selectedBookingUID == item.uid {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(.brandPink)
-                                        }
-                                    }
-                                    .padding()
-                                    .background(selectedBookingUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 14)
-                                            .stroke(selectedBookingUID == item.uid ? Color.brandPink : Color.brandBorder, lineWidth: 1)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
+                    ScheduleSection(
+                        bookings: bookings,
+                        selectedUID: $selectedBookingUID,
+                        fee: $noShowFeeDollars,
+                        onAction: onAction
+                    )
 
                     Text(statusMessage)
                         .font(.footnote)
@@ -616,6 +577,139 @@ private struct BookingsTab: View {
             .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
                 Button("Charge card", role: .destructive, action: onChargeNoShow)
                 Button("Cancel", role: .cancel) {}
+            }
+        }
+    }
+}
+
+private struct ScheduleSection: View {
+    let bookings: [BookingItem]
+    @Binding var selectedUID: String
+    @Binding var fee: String
+    let onAction: (String, [String: Any]) -> Void
+
+    @State private var day = Date()
+    @State private var showWeek = false
+    @State private var moving: BookingItem?
+    @State private var newTime = Date()
+    @State private var cancelling: BookingItem?
+    @State private var marking: BookingItem?
+    @State private var showTimeOff = false
+    @State private var offStart = Date()
+    @State private var offEnd = Date()
+
+    private var visible: [BookingItem] {
+        let cal = Calendar.current
+        return bookings.filter {
+            cal.isDate($0.startTime, equalTo: day, toGranularity: showWeek ? .weekOfYear : .day)
+        }
+    }
+
+    private func path(_ item: BookingItem, _ action: String) -> String {
+        "/admin/bookings/\(item.uid)/\(action)"
+    }
+
+    private func isoDay(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("View", selection: $showWeek) {
+                Text("Day").tag(false)
+                Text("Week").tag(true)
+            }
+            .pickerStyle(.segmented)
+            DatePicker("Date", selection: $day, displayedComponents: .date)
+            Button("Block days off") { showTimeOff = true }
+
+            if visible.isEmpty {
+                Text("Nothing booked.").foregroundStyle(.brandMuted)
+            }
+            ForEach(visible) { item in
+                HStack {
+                    Button {
+                        selectedUID = item.uid
+                        fee = item.priceCents.map { String(format: "%.2f", Double($0) * 0.5 / 100.0) } ?? ""
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.clientName ?? item.title).fontWeight(.semibold).foregroundStyle(.brandText)
+                            Text(item.startTime.formatted(.dateTime.weekday().month().day().hour().minute()))
+                                .font(.caption).foregroundStyle(.brandMuted)
+                            Text(item.absent == true ? "\(item.title), no-show" : item.title)
+                                .font(.caption).foregroundStyle(.brandMuted)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+
+                    Menu {
+                        Button("Reschedule") { newTime = item.startTime; moving = item }
+                        if item.startTime < Date() && item.email != nil {
+                            Button("Mark as no-show") { marking = item }
+                        }
+                        Button("Cancel booking", role: .destructive) { cancelling = item }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").font(.title3)
+                    }
+                }
+                .padding()
+                .background(selectedUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        .tint(.brandPink)
+        .alert("Cancel this booking?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }), presenting: cancelling) { item in
+            Button("Cancel booking", role: .destructive) { onAction(path(item, "cancel"), [:]) }
+            Button("Keep it", role: .cancel) {}
+        } message: { item in
+            Text("\(item.clientName ?? item.title). If a late fee applies, charge it first.")
+        }
+        .alert("Mark as no-show?", isPresented: Binding(get: { marking != nil }, set: { if !$0 { marking = nil } }), presenting: marking) { item in
+            Button("Mark no-show") { onAction(path(item, "absent"), ["email": item.email ?? ""]) }
+            Button("Not yet", role: .cancel) {}
+        } message: { _ in
+            Text("This does not charge the card.")
+        }
+        .sheet(item: $moving) { item in
+            NavigationStack {
+                Form {
+                    DatePicker("New time", selection: $newTime, in: Date()...)
+                }
+                .navigationTitle("Reschedule")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Close") { moving = nil } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Move booking") {
+                            let whole = Date(timeIntervalSince1970: (newTime.timeIntervalSince1970 / 60).rounded(.down) * 60)
+                            onAction(path(item, "reschedule"), ["start": whole.ISO8601Format()])
+                            moving = nil
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showTimeOff) {
+            NavigationStack {
+                Form {
+                    DatePicker("First day off", selection: $offStart, displayedComponents: .date)
+                    DatePicker("Last day off", selection: $offEnd, in: offStart..., displayedComponents: .date)
+                }
+                .navigationTitle("Block days off")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Close") { showTimeOff = false } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Block days") {
+                            onAction("/admin/time-off", [
+                                "start": isoDay(offStart) + "T00:00:00.000Z",
+                                "end": isoDay(max(offStart, offEnd)) + "T23:59:59.999Z"
+                            ])
+                            showTimeOff = false
+                        }
+                    }
+                }
             }
         }
     }
