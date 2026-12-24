@@ -285,7 +285,8 @@ struct ContentView: View {
                 onSaveReceipt: { Task { await saveReceipt() } },
                 onClearPhoto: { capturedPhoto = nil },
                 onUpdateLog: { updated in Task { await updateReceiptLog(updated) } },
-                onDeleteLog: { entry in Task { await deleteReceiptLog(entry) } }
+                onDeleteLog: { entry in Task { await deleteReceiptLog(entry) } },
+                loadPhoto: { id in await loadReceiptPhoto(id) }
             )
             .tabItem { Label("Receipts", systemImage: "doc.text.viewfinder") }
             .tag(AppTab.receipts)
@@ -564,6 +565,16 @@ struct ContentView: View {
             receiptLogs[idx] = patched
             ReceiptLogStore.save(receiptLogs)
         }
+    }
+
+    private func loadReceiptPhoto(_ serverId: String) async -> UIImage? {
+        guard let token = KeychainStore.load(), let base = normalizedBaseURL(),
+              let url = URL(string: base + "/admin/receipts/\(serverId)/photo") else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return UIImage(data: data)
     }
 
     private func deleteReceiptLog(_ entry: ReceiptLogEntry) async {
@@ -2337,9 +2348,11 @@ private struct ReceiptsTab: View {
     let onClearPhoto: () -> Void
     let onUpdateLog: (ReceiptLogEntry) -> Void
     let onDeleteLog: (ReceiptLogEntry) -> Void
+    let loadPhoto: @MainActor (String) async -> UIImage?
 
     @FocusState private var focusedField: ReceiptField?
     @State private var editingEntry: ReceiptLogEntry?
+    @State private var photoEntry: ReceiptLogEntry?
 
     private var thisYear: [ReceiptLogEntry] {
         logs.filter { Calendar.current.isDate($0.timestamp, equalTo: Date(), toGranularity: .year) }
@@ -2526,6 +2539,16 @@ private struct ReceiptsTab: View {
                                             .font(.caption2)
                                             .foregroundStyle(entry.httpStatus == 200 || entry.httpStatus == 201 ? .brandMuted : .brandPink)
                                         Spacer()
+                                        if entry.hasPhoto && entry.serverId != nil {
+                                            Button {
+                                                photoEntry = entry
+                                            } label: {
+                                                Label("Photo", systemImage: "photo")
+                                                    .font(.caption.weight(.medium))
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .tint(.brandPink)
+                                        }
                                         Button {
                                             editingEntry = entry
                                         } label: {
@@ -2566,12 +2589,79 @@ private struct ReceiptsTab: View {
             .sheet(isPresented: $showCamera) {
                 CameraPickerView(image: $capturedPhoto)
             }
+            .sheet(item: $photoEntry) { entry in
+                ReceiptPhotoSheet(entry: entry, loadPhoto: loadPhoto)
+            }
             .sheet(item: $editingEntry) { entry in
                 ReceiptEditSheet(entry: entry) { updated in
                     onUpdateLog(updated)
                 }
             }
         }
+    }
+}
+
+private struct ReceiptPhotoSheet: View {
+    let entry: ReceiptLogEntry
+    let loadPhoto: @MainActor (String) async -> UIImage?
+    @State private var photo: UIImage?
+    @State private var failed = false
+    @State private var zoomed = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.brandBg.ignoresSafeArea())
+                .navigationTitle(entry.vendor)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                    if let photo {
+                        ToolbarItem(placement: .primaryAction) {
+                            let image = Image(uiImage: photo)
+                            ShareLink(item: image, preview: SharePreview(entry.vendor, image: image))
+                        }
+                    }
+                }
+        }
+        .tint(.brandPink)
+        .task { await load() }
+    }
+
+    @ViewBuilder private var content: some View {
+        if let photo {
+            GeometryReader { geo in
+                ScrollView([.horizontal, .vertical]) {
+                    Image(uiImage: photo)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: geo.size.width * (zoomed ? 2.5 : 1))
+                        .onTapGesture(count: 2) { withAnimation { zoomed.toggle() } }
+                        .accessibilityLabel("Receipt photo from \(entry.vendor)")
+                }
+            }
+        } else if failed {
+            VStack(spacing: 12) {
+                Text("Couldn't load this photo.").foregroundStyle(.brandText)
+                Button("Try again") { Task { await load() } }
+                    .brandGlassButton()
+            }
+        } else {
+            ProgressView()
+        }
+    }
+
+    private func load() async {
+        failed = false
+        guard let id = entry.serverId, let image = await loadPhoto(id) else {
+            failed = true
+            return
+        }
+        photo = image
     }
 }
 
