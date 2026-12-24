@@ -2626,6 +2626,11 @@ private struct OpsTab: View {
                         RoundedRectangle(cornerRadius: 26)
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
+
+                    Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown")")
+                        .font(.footnote)
+                        .foregroundStyle(.brandMuted)
+                        .frame(maxWidth: .infinity)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)

@@ -19,6 +19,21 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      # One higher than the last release: v0.24.0, v0.25.0, ... Cancelled and failed
+      # builds never publish a release, so they don't use up a number.
+      - name: Choose version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LAST=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" -q .tag_name || true)
+          if [[ "$LAST" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            VERSION="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
+          else
+            VERSION="0.24.0"
+          fi
+          echo "Last release: $LAST, this build: $VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
       - name: Build unsigned app
         run: |
           mkdir -p build/ipa/Payload
@@ -28,6 +43,8 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build/dd \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
@@ -41,8 +58,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mv build/EstheticsAdmin-unsigned.ipa build/EstheticsAdmin.ipa
-          gh release create "build-${{ github.run_number }}" build/EstheticsAdmin.ipa \
+          gh release create "v$VERSION" build/EstheticsAdmin.ipa \
             --target "$GITHUB_SHA" \
-            --title "Build ${{ github.run_number }}" \
+            --title "Version $VERSION" \
             --notes "Download EstheticsAdmin.ipa below." \
             --latest
