@@ -4,6 +4,7 @@ import PhotosUI
 import Vision
 import UniformTypeIdentifiers
 import UIKit
+import LocalAuthentication
 
 private extension Color {
     static let brandBg = Color(red: 13 / 255, green: 13 / 255, blue: 15 / 255)             // #0D0D0F
@@ -160,6 +161,11 @@ struct ContentView: View {
             }
             .tabItem { Label("Money", systemImage: "dollarsign.circle") }
 
+            ClientsTab { path, method, body in
+                await callWorker(path: path, method: method, body: body)
+            }
+            .tabItem { Label("Clients", systemImage: "person.2") }
+
             OpsTab(
                 workerBaseURL: $workerBaseURL,
                 tokenInput: $tokenInput,
@@ -175,7 +181,7 @@ struct ContentView: View {
                     Task { await uploadIndexHTML(from: fileURL) }
                 }
             )
-            .tabItem { Label("Ops", systemImage: "gearshape") }
+            .tabItem { Label("Settings", systemImage: "gearshape") }
         }
         .tint(.brandPink)
         .preferredColorScheme(.dark)
@@ -202,7 +208,7 @@ struct ContentView: View {
 
     private func loadBookings() async {
         guard let base = normalizedBaseURL() else {
-            matchBanner = "Set Worker Base URL in Ops tab."
+            matchBanner = "Add your address in Settings."
             return
         }
         isLoadingBookings = true
@@ -219,7 +225,7 @@ struct ContentView: View {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(code) else {
-                matchBanner = "Bookings fetch returned HTTP \(code). Showing fallback list."
+                matchBanner = "Bookings aren't loading. Details are in Settings."
                 statusMessage = String(data: data, encoding: .utf8) ?? "HTTP \(code)"
                 return
             }
@@ -228,7 +234,7 @@ struct ContentView: View {
             applyNoShowWindowSelection(decoded.bookings)
             statusMessage = "Loaded \(decoded.bookings.count) bookings"
         } catch {
-            matchBanner = "Couldn't load bookings; showing last 5 cached/fallback."
+            matchBanner = "Bookings aren't loading. Details are in Settings."
             statusMessage = "Error: \(error.localizedDescription)"
         }
     }
@@ -471,7 +477,7 @@ struct ContentView: View {
     @discardableResult
     private func callWorker(path: String, method: String, body: [String: Any]?) async -> (status: Int, body: String) {
         guard let token = KeychainStore.load(), !token.isEmpty else {
-            let msg = "Paste Worker token in Ops tab first"
+            let msg = "Paste your token in Settings first"
             statusMessage = msg
             return (0, msg)
         }
@@ -492,7 +498,7 @@ struct ContentView: View {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let text = String(data: data, encoding: .utf8) ?? ""
-            statusMessage = "HTTP \(code): \(text)"
+            statusMessage = (200...299).contains(code) ? "Ready" : "HTTP \(code): \(text)"
             return (code, text)
         } catch {
             let msg = "Error: \(error.localizedDescription)"
@@ -594,9 +600,6 @@ private struct BookingsTab: View {
                         loadSlots: loadSlots
                     )
 
-                    Text(statusMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.brandMuted)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -607,6 +610,165 @@ private struct BookingsTab: View {
             .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
                 Button("Charge card", role: .destructive, action: onChargeNoShow)
                 Button("Cancel", role: .cancel) {}
+            }
+        }
+    }
+}
+
+private struct Client: Codable, Identifiable {
+    var id = UUID().uuidString.lowercased()
+    var name = ""
+    var phone = ""
+    var email = ""
+    var allergies = ""
+    var medications = ""
+    var serviceNotes = ""
+    var consentSigned = false
+    var photoPermission = false
+    var visits: [String] = []
+}
+
+private struct ClientRef: Decodable, Identifiable {
+    let id: String
+    let name: String
+}
+
+private struct ClientsTab: View {
+    let api: (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var unlocked = false
+    @State private var clients: [ClientRef] = []
+    @State private var search = ""
+    @State private var editing: Client?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if unlocked {
+                    List(clients.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { ref in
+                        Button(ref.name) { Task { await open(ref.id) } }
+                    }
+                    .searchable(text: $search)
+                    .refreshable { await load() }
+                    .toolbar { Button("Add client", systemImage: "plus") { editing = Client() } }
+                    .task { await load() }
+                } else {
+                    Button("Unlock client files") { unlock() }
+                }
+            }
+            .navigationTitle("Clients")
+            .sheet(item: $editing) { client in
+                ClientSheet(client: client, save: save, delete: remove)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                unlocked = false
+                editing = nil
+                clients = []
+            }
+        }
+    }
+
+    private func unlock() {
+        LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Open client files") { @Sendable ok, _ in
+            Task { @MainActor in unlocked = ok }
+        }
+    }
+
+    private func load() async {
+        struct Reply: Decodable { let clients: [ClientRef] }
+        let result = await api("/admin/clients", "GET", nil)
+        if let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) {
+            clients = reply.clients.sorted { $0.name < $1.name }
+        }
+    }
+
+    private func open(_ id: String) async {
+        let result = await api("/admin/clients/\(id)", "GET", nil)
+        if result.status == 200 {
+            editing = try? JSONDecoder().decode(Client.self, from: Data(result.body.utf8))
+        }
+    }
+
+    private func save(_ client: Client) async -> Bool {
+        guard let data = try? JSONEncoder().encode(client),
+              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        guard await api("/admin/clients/\(client.id)", "PUT", body).status == 200 else { return false }
+        clients.removeAll { $0.id == client.id }
+        clients.append(ClientRef(id: client.id, name: client.name))
+        clients.sort { $0.name < $1.name }
+        return true
+    }
+
+    private func remove(_ client: Client) async {
+        if await api("/admin/clients/\(client.id)", "DELETE", nil).status == 200 {
+            clients.removeAll { $0.id == client.id }
+            editing = nil
+        }
+    }
+}
+
+private struct ClientSheet: View {
+    @State var client: Client
+    let save: (Client) async -> Bool
+    let delete: (Client) async -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var newVisit = ""
+    @State private var failed = false
+    @State private var confirmDelete = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Contact") {
+                    TextField("Name", text: $client.name)
+                    TextField("Phone", text: $client.phone).keyboardType(.phonePad)
+                    TextField("Email", text: $client.email)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                }
+                Section("Before every service") {
+                    TextField("Allergies and skin conditions", text: $client.allergies, axis: .vertical)
+                    TextField("Medications (retinoids, etc.)", text: $client.medications, axis: .vertical)
+                    Toggle("Signed consent form", isOn: $client.consentSigned)
+                    Toggle("Photos allowed", isOn: $client.photoPermission)
+                }
+                Section("Lash map and peel notes") {
+                    TextField("Curl, length, strength...", text: $client.serviceNotes, axis: .vertical)
+                }
+                Section("Visits") {
+                    TextField("Notes from today", text: $newVisit, axis: .vertical)
+                    ForEach(client.visits, id: \.self) { Text($0) }
+                }
+                Button("Delete client", role: .destructive) { confirmDelete = true }
+            }
+            .navigationTitle(client.name.isEmpty ? "New client" : client.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        Task {
+                            var updated = client
+                            if !newVisit.isEmpty {
+                                updated.visits.insert("\(Date().formatted(date: .abbreviated, time: .shortened)): \(newVisit)", at: 0)
+                            }
+                            if await save(updated) { dismiss() } else { failed = true }
+                        }
+                    }
+                    .disabled(client.name.isEmpty)
+                }
+            }
+            .alert("Not saved", isPresented: $failed) {
+                Button("OK") {}
+            } message: {
+                Text("Your changes are still here. Check Settings for the reason.")
+            }
+            .confirmationDialog("Delete this client for good?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) { Task { await delete(client) } }
             }
         }
     }
@@ -656,8 +818,7 @@ private struct MoneyTab: View {
     var body: some View {
         NavigationStack {
             List {
-                if !message.isEmpty { Text(message).foregroundStyle(.orange) }
-                if let s = summary {
+                                if let s = summary {
                     let other = s.income.reduce(0) { $0 + $1.cents }
                     Section("This year") {
                         LabeledContent("Stripe, after refunds", value: money(s.stripeCents))
@@ -732,7 +893,7 @@ private struct MoneyTab: View {
             summary = decoded
             message = ""
         } else {
-            message = "Couldn't load money (HTTP \(result.status)) \(result.body)"
+            message = "Couldn't load money"
         }
     }
 
@@ -1101,9 +1262,6 @@ private struct ReceiptsTab: View {
                         .tint(.brandPink)
                         .disabled(isSavingReceipt)
 
-                        Text(statusMessage)
-                            .font(.footnote)
-                            .foregroundStyle(.brandMuted)
                     }
                     .padding()
                     .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
@@ -1144,7 +1302,7 @@ private struct ReceiptsTab: View {
                                         .font(.caption)
                                         .foregroundStyle(.brandMuted)
                                     HStack {
-                                        Text("\(entry.timestamp.formatted(date: .abbreviated, time: .shortened)) • HTTP \(entry.httpStatus)")
+                                        Text("\(entry.timestamp.formatted(date: .abbreviated, time: .shortened))")
                                             .font(.caption2)
                                             .foregroundStyle(entry.httpStatus == 200 || entry.httpStatus == 201 ? .green : .orange)
                                         Spacer()
@@ -1323,7 +1481,7 @@ private struct OpsTab: View {
             }
             .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
-            .navigationTitle("Ops")
+            .navigationTitle("Settings")
             .fileImporter(
                 isPresented: $showFileImporter,
                 allowedContentTypes: [.html]
