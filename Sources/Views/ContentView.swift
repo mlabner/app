@@ -74,6 +74,134 @@ struct BookingItem: Identifiable, Decodable {
     }
 }
 
+@MainActor private let isPad = UIDevice.current.userInterfaceIdiom == .pad
+
+// "$1,250.50" becomes 1250.5. The iPad keyboard has every key, so extra symbols are allowed.
+private func dollars(_ text: String) -> Double? {
+    let cleaned = text.trimmingCharacters(in: .whitespaces)
+        .replacingOccurrences(of: "$", with: "")
+        .replacingOccurrences(of: ",", with: "")
+    guard let value = Double(cleaned), value.isFinite else { return nil }
+    return value
+}
+
+private func unreadable(_ text: String) -> Bool {
+    !text.trimmingCharacters(in: .whitespaces).isEmpty && dollars(text) == nil
+}
+
+private func cleanAmount(_ text: String) -> String {
+    guard let value = dollars(text) else { return "0.00" }
+    return String(format: "%.2f", value)
+}
+
+// Two columns on a full-size iPad window, one on an iPhone or a narrow iPad window.
+private struct Columns<Left: View, Right: View>: View {
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @ViewBuilder let left: Left
+    @ViewBuilder let right: Right
+
+    var body: some View {
+        let layout = isPad && sizeClass == .regular
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: 20))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
+        layout {
+            VStack(alignment: .leading, spacing: 16) { left }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            VStack(alignment: .leading, spacing: 16) { right }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+}
+
+// The same idea for screens made of list sections.
+private struct ColumnLists<Left: View, Right: View>: View {
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @ViewBuilder let left: Left
+    @ViewBuilder let right: Right
+
+    var body: some View {
+        if isPad && sizeClass == .regular {
+            HStack(spacing: 0) {
+                List { left }
+                List { right }
+            }
+        } else {
+            List {
+                left
+                right
+            }
+        }
+    }
+}
+
+// Reloads after the app was in the background, so changes from the other device show up.
+// The Face ID prompt doesn't count as leaving.
+private struct ReloadOnReturn: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var wasAway = false
+    let action: @MainActor () async -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: scenePhase) { _, phase in
+            if phase == .background { wasAway = true }
+            if phase == .active && wasAway {
+                wasAway = false
+                Task { await action() }
+            }
+        }
+    }
+}
+
+private extension View {
+    func reloadOnReturn(_ action: @escaping @MainActor () async -> Void) -> some View {
+        modifier(ReloadOnReturn(action: action))
+    }
+}
+
+// The iPad's side menu.
+private struct SideMenu: View {
+    @Binding var tab: AppTab
+    let showToday: Bool
+    let openSettings: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if showToday { item("Today", "sun.max", .today) }
+            item("Bookings", "calendar", .bookings)
+            item("Receipts", "doc.text.viewfinder", .receipts)
+            item("Money", "dollarsign.circle", .money)
+            item("Clients", "person.2", .clients)
+            Spacer()
+            Button(action: openSettings) { label("Settings", "gearshape", selected: false) }
+                .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 24)
+        .frame(width: 100)
+        .frame(maxHeight: .infinity)
+        .background(Color.brandSurface.ignoresSafeArea())
+    }
+
+    private func item(_ title: String, _ icon: String, _ value: AppTab) -> some View {
+        Button { tab = value } label: { label(title, icon, selected: tab == value) }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(tab == value ? .isSelected : [])
+    }
+
+    private func label(_ title: String, _ icon: String, selected: Bool) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon).font(.title2)
+            Text(title).font(.caption).lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .foregroundStyle(selected ? Color.brandPink : Color.brandMuted)
+        .background(selected ? Color.brandSurfaceElevated : Color.clear, in: RoundedRectangle(cornerRadius: 18))
+        .contentShape(Rectangle())
+        .hoverEffect()
+    }
+}
+
 struct ReceiptLogEntry: Identifiable, Codable, Equatable {
     let id: UUID
     var serverId: String?
@@ -194,6 +322,7 @@ private struct ReceiptPage: Decodable {
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("workerBaseURL") private var workerBaseURL = "https://estheticsbymiquel.cb4vzq9scc.workers.dev"
     @State private var tokenInput = ""
     @State private var statusMessage = "Ready"
@@ -224,6 +353,8 @@ struct ContentView: View {
     @State private var isSavingReceipt = false
     @State private var receiptLogs: [ReceiptLogEntry] = ReceiptLogStore.load()
     @State private var isSyncingReceipts = false
+    // Goes up with every local change, so an older list from the server is never used over it.
+    @State private var receiptChanges = 0
 
     // Ops / website index.html uploader state
     @State private var isUploadingIndex = false
@@ -251,7 +382,11 @@ struct ContentView: View {
             )
     }
 
-    var body: some View {
+    // The side menu replaces the tab bar on a full-size iPad window.
+    private var hasSideMenu: Bool { isPad && sizeClass == .regular }
+    private var tabBar: Visibility { hasSideMenu ? .hidden : .automatic }
+
+    private var tabs: some View {
         TabView(selection: $tab) {
             if showToday {
                 TodayTab(
@@ -260,6 +395,7 @@ struct ContentView: View {
                     refresh: { await loadBookings() },
                     openSettings: { showSettings = true }
                 )
+                .toolbar(tabBar, for: .tabBar)
                 .tabItem { Label("Today", systemImage: "sun.max") }
                 .tag(AppTab.today)
             }
@@ -279,6 +415,7 @@ struct ContentView: View {
                 api: { path, method, body in await callWorker(path: path, method: method, body: body) },
                 openSettings: { showSettings = true }
             )
+            .toolbar(tabBar, for: .tabBar)
             .tabItem { Label("Bookings", systemImage: "calendar") }
             .tag(AppTab.bookings)
 
@@ -299,24 +436,47 @@ struct ContentView: View {
                 onClearPhoto: { capturedPhoto = nil },
                 onUpdateLog: { updated in Task { await updateReceiptLog(updated) } },
                 onDeleteLog: { entry in Task { await deleteReceiptLog(entry) } },
-                loadPhoto: { entry in await loadReceiptPhoto(entry) }
+                loadPhoto: { entry in await loadReceiptPhoto(entry) },
+                refresh: {
+                    await syncReceipts()
+                    await restoreReceipts()
+                }
             )
+            .toolbar(tabBar, for: .tabBar)
             .tabItem { Label("Receipts", systemImage: "doc.text.viewfinder") }
             .tag(AppTab.receipts)
 
             MoneyTab(receipts: visibleReceipts) { path, method, body in
                 await callWorker(path: path, method: method, body: body)
             }
+            .toolbar(tabBar, for: .tabBar)
             .tabItem { Label("Money", systemImage: "dollarsign.circle") }
             .tag(AppTab.money)
 
             ClientsTab { path, method, body in
                 await callWorker(path: path, method: method, body: body)
             }
+            .toolbar(tabBar, for: .tabBar)
             .tabItem { Label("Clients", systemImage: "person.2") }
             .tag(AppTab.clients)
         }
         .shrinkingTabBar()
+    }
+
+    var body: some View {
+        Group {
+            if isPad {
+                HStack(spacing: 0) {
+                    if hasSideMenu {
+                        SideMenu(tab: $tab, showToday: showToday) { showSettings = true }
+                    }
+                    tabs
+                }
+                .background(Color.brandBg.ignoresSafeArea())
+            } else {
+                tabs
+            }
+        }
         .sheet(isPresented: $showSettings) { settingsScreen }
         .tint(.brandPink)
         .preferredColorScheme(.dark)
@@ -326,11 +486,14 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { AppLock.lock() }
-            if phase == .active { Task { await syncReceipts() } }
             if phase == .active && AppLock.promptOnReturn {
                 AppLock.unlock()
                 Task { await loadBookings(quiet: true) }
             }
+        }
+        .reloadOnReturn {
+            await syncReceipts()
+            await restoreReceipts()
         }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
@@ -463,22 +626,32 @@ struct ContentView: View {
             statusMessage = "Select or enter a booking UID first"
             return
         }
+        let typedFee = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines)
+        var payload: [String: Any] = ["bookingUid": selectedBookingUID]
+        if !typedFee.isEmpty {
+            // Never fall back to the saved fee when a typed one can't be read.
+            guard let fee = dollars(typedFee), fee > 0 else {
+                statusMessage = "The fee has to be a number, like 40. Nothing was charged."
+                return
+            }
+            payload["amountCents"] = Int((fee * 100).rounded())
+        }
         isChargingNoShow = true
         defer { isChargingNoShow = false }
-
-        var payload: [String: Any] = ["bookingUid": selectedBookingUID]
-        let cleanedFee = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let dollars = Double(cleanedFee), dollars > 0 {
-            payload["amountCents"] = Int((dollars * 100.0).rounded())
-        }
 
         await callWorker(path: "/admin/no-show", method: "POST", body: payload)
     }
 
-    // Adds receipts saved on the server that this phone doesn't have, such as after a reinstall.
+    private func saveReceiptLogs() {
+        receiptChanges += 1
+        ReceiptLogStore.save(receiptLogs)
+    }
+
+    // Matches this device to the server: new, edited and deleted receipts from your other
+    // device. Anything still waiting to be sent from here is left alone.
     private func restoreReceipts() async {
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let startedAt = receiptChanges
+        var server: [ReceiptPage.Item] = []
         var cursor: String?
         repeat {
             var path = "/admin/receipts"
@@ -486,29 +659,39 @@ struct ContentView: View {
             let result = await callWorker(path: path, method: "GET", body: nil)
             guard result.status == 200,
                   let page = try? JSONDecoder().decode(ReceiptPage.self, from: Data(result.body.utf8)) else { return }
-            let known = Set(receiptLogs.map(\.syncId))
-            var missing: [ReceiptLogEntry] = []
-            for item in page.receipts where !known.contains(item.id) {
-                missing.append(ReceiptLogEntry(
-                    id: UUID(),
-                    serverId: item.id,
-                    timestamp: item.createdAt.flatMap { parser.date(from: $0) } ?? Date(),
-                    vendor: item.vendor.isEmpty ? "Unknown Vendor" : item.vendor,
-                    total: item.total.isEmpty ? "0.00" : item.total,
-                    taxPaid: item.taxPaid.isEmpty ? "0.00" : item.taxPaid,
-                    category: item.category,
-                    needsUseTaxReview: item.needsUseTaxReview,
-                    hasPhoto: item.photoKey != nil,
-                    httpStatus: 200,
-                    serverResponse: ""
-                ))
-            }
-            if !missing.isEmpty {
-                receiptLogs = (receiptLogs + missing).sorted { $0.timestamp > $1.timestamp }
-                ReceiptLogStore.save(receiptLogs)
-            }
+            server += page.receipts
             cursor = page.cursor
         } while cursor != nil
+        // Something changed here while that was loading, so the answer may already be old.
+        guard startedAt == receiptChanges else { return }
+
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let ids = Set(server.map(\.id))
+        var logs = receiptLogs.filter { entry in
+            guard entry.pending != true, let id = entry.serverId else { return true }
+            return ids.contains(id)
+        }
+        for item in server {
+            let index = logs.firstIndex { $0.syncId == item.id }
+            if let index, logs[index].pending == true { continue }
+            let entry = ReceiptLogEntry(
+                id: index.map { logs[$0].id } ?? UUID(),
+                serverId: item.id,
+                timestamp: item.createdAt.flatMap { parser.date(from: $0) } ?? Date(),
+                vendor: item.vendor.isEmpty ? "Unknown Vendor" : item.vendor,
+                total: item.total.isEmpty ? "0.00" : item.total,
+                taxPaid: item.taxPaid.isEmpty ? "0.00" : item.taxPaid,
+                category: item.category,
+                needsUseTaxReview: item.needsUseTaxReview,
+                hasPhoto: item.photoKey != nil,
+                httpStatus: 200,
+                serverResponse: ""
+            )
+            if let index { logs[index] = entry } else { logs.append(entry) }
+        }
+        receiptLogs = logs.sorted { $0.timestamp > $1.timestamp }
+        ReceiptLogStore.save(receiptLogs)
     }
 
     // Saved on the phone first, then sent, so bad signal can't lose a receipt or its photo.
@@ -519,7 +702,7 @@ struct ContentView: View {
 
         let id = UUID()
         if let photo = capturedPhoto, !ReceiptPhotoStore.save(photo, for: id) {
-            statusMessage = "Couldn't save the receipt photo. Your iPhone may be out of storage."
+            statusMessage = "Couldn't save the receipt photo. This device may be out of storage."
             return
         }
         receiptLogs.insert(ReceiptLogEntry(
@@ -527,8 +710,8 @@ struct ContentView: View {
             serverId: nil,
             timestamp: Date(),
             vendor: receiptVendor.isEmpty ? "Unknown Vendor" : receiptVendor,
-            total: receiptTotal.isEmpty ? "0.00" : receiptTotal,
-            taxPaid: receiptTax.isEmpty ? "0.00" : receiptTax,
+            total: cleanAmount(receiptTotal),
+            taxPaid: cleanAmount(receiptTax),
             category: receiptCategory,
             needsUseTaxReview: noTax,
             hasPhoto: capturedPhoto != nil,
@@ -536,7 +719,7 @@ struct ContentView: View {
             serverResponse: "",
             pending: true
         ), at: 0)
-        ReceiptLogStore.save(receiptLogs)
+        saveReceiptLogs()
 
         receiptVendor = ""
         receiptTotal = ""
@@ -579,7 +762,7 @@ struct ContentView: View {
                     receiptLogs[index].pending = nil
                 }
             }
-            ReceiptLogStore.save(receiptLogs)
+            saveReceiptLogs()
         }
     }
 
@@ -607,12 +790,12 @@ struct ContentView: View {
         dismissKeyboard()
         guard let index = receiptLogs.firstIndex(where: { $0.id == updated.id }) else { return }
         receiptLogs[index].vendor = updated.vendor
-        receiptLogs[index].total = updated.total
-        receiptLogs[index].taxPaid = updated.taxPaid
+        receiptLogs[index].total = cleanAmount(updated.total)
+        receiptLogs[index].taxPaid = cleanAmount(updated.taxPaid)
         receiptLogs[index].category = updated.category
         receiptLogs[index].needsUseTaxReview = updated.needsUseTaxReview
         receiptLogs[index].pending = true
-        ReceiptLogStore.save(receiptLogs)
+        saveReceiptLogs()
         await syncReceipts()
     }
 
@@ -632,7 +815,7 @@ struct ContentView: View {
         guard let index = receiptLogs.firstIndex(where: { $0.id == entry.id }) else { return }
         receiptLogs[index].deleted = true
         receiptLogs[index].pending = true
-        ReceiptLogStore.save(receiptLogs)
+        saveReceiptLogs()
         await syncReceipts()
     }
 
@@ -776,6 +959,13 @@ private enum AppLock {
     static var window: UIWindow?
     static var promptOnReturn = false
 
+    // Face ID on the iPhone, Touch ID on the iPad Air.
+    static let method: String = {
+        let context = LAContext()
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        return context.biometryType == .touchID ? "Touch ID" : "Face ID"
+    }()
+
     static func lock() {
         promptOnReturn = true
         guard window == nil,
@@ -803,7 +993,7 @@ private struct LockScreen: View {
     var body: some View {
         ZStack {
             Color.brandBg.ignoresSafeArea()
-            Button("Unlock with Face ID") { AppLock.unlock() }
+            Button("Unlock with \(AppLock.method)") { AppLock.unlock() }
                 .font(.headline)
                 .foregroundStyle(.brandPink)
                 .brandGlassButton()
@@ -837,16 +1027,21 @@ private struct BookingsTab: View {
 
     @State private var confirmCharge = false
 
+    private var feeProblem: Bool {
+        let typed = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !typed.isEmpty && (dollars(typed) ?? 0) <= 0
+    }
+
     private var chargeSummary: String {
         let who = bookings.first { $0.uid == selectedBookingUID }?.clientName ?? "booking \(selectedBookingUID)"
-        let fee = noShowFeeDollars.isEmpty ? "the saved 50% fee" : "$\(noShowFeeDollars)"
+        let fee = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "the saved 50% fee" : "$\(cleanAmount(noShowFeeDollars))"
         return "Charge \(fee) to \(who)?"
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                Columns {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("No-Show Window (15–30m)")
@@ -876,6 +1071,10 @@ private struct BookingsTab: View {
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.decimalPad)
 
+                        if feeProblem {
+                            Text("Enter the fee as a number, like 40.").font(.footnote).foregroundStyle(.brandPink)
+                        }
+
                         Button { confirmCharge = true } label: {
                             HStack {
                                 if isChargingNoShow { ProgressView().tint(.brandBg) }
@@ -888,7 +1087,11 @@ private struct BookingsTab: View {
                         }
                         .brandProminentButton()
                         .tint(.brandPink)
-                        .disabled(selectedBookingUID.isEmpty || isChargingNoShow)
+                        .disabled(selectedBookingUID.isEmpty || isChargingNoShow || feeProblem)
+                        .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
+                            Button("Charge card", role: .destructive, action: onChargeNoShow)
+                            Button("Cancel", role: .cancel) {}
+                        }
                     }
                     .padding()
                     .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
@@ -896,7 +1099,7 @@ private struct BookingsTab: View {
                         RoundedRectangle(cornerRadius: 26)
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
-
+                } right: {
                     ScheduleSection(
                         bookings: bookings,
                         selectedUID: $selectedBookingUID,
@@ -914,15 +1117,11 @@ private struct BookingsTab: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Bookings")
             .toolbar { Button("Settings", systemImage: "gearshape", action: openSettings) }
-            .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
-                Button("Charge card", role: .destructive, action: onChargeNoShow)
-                Button("Cancel", role: .cancel) {}
-            }
         }
     }
 }
 
-private struct Client: Codable, Identifiable {
+private struct Client: Codable, Identifiable, Equatable {
     var id = UUID().uuidString.lowercased()
     var name = ""
     var phone = ""
@@ -935,7 +1134,7 @@ private struct Client: Codable, Identifiable {
     var consents: [ConsentSummary]?
 }
 
-private struct ConsentSummary: Codable, Identifiable {
+private struct ConsentSummary: Codable, Identifiable, Equatable {
     let id: String
     let title: String
     let signedAt: String
@@ -1068,7 +1267,7 @@ private struct ConsentSigningView: View {
                     ))
                 }
             }
-            Button("Continue, then hand over the phone") { reading = true }
+            Button("Continue, then hand over the \(isPad ? "iPad" : "phone")") { reading = true }
                 .disabled(selected.isEmpty)
         }
         .scrollContentBackground(.hidden)
@@ -1091,7 +1290,9 @@ private struct ConsentSigningView: View {
                         .textContentType(.name)
                         .submitLabel(.done)
                 }
+                .frame(maxWidth: 700)
                 .padding()
+                .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
 
@@ -1116,7 +1317,10 @@ private struct ConsentSigningView: View {
                 .brandProminentButton()
                 .disabled(saving || photos == nil || !hasSignature || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
+            // The same width in both iPad directions, so turning it doesn't move the signature.
+            .frame(maxWidth: 700)
             .padding()
+            .frame(maxWidth: .infinity)
             .background(Color.brandSurface)
         }
     }
@@ -1126,7 +1330,7 @@ private struct ConsentSigningView: View {
             Color.white
             signaturePath.stroke(.black, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
         }
-        .frame(height: 130)
+        .frame(height: isPad ? 200 : 130)
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .contentShape(Rectangle())
         .gesture(
@@ -1244,28 +1448,85 @@ private struct ClientRef: Decodable, Identifiable {
 private struct ClientsTab: View {
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
 
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var clients: [ClientRef] = []
     @State private var emptyText = "Loading..."
     @State private var search = ""
     @State private var editing: Client?
+    @State private var opened = 0
+    @State private var opening = ""
+    @State private var unsaved = false
+    @State private var finishFirst = false
 
     var body: some View {
+        if isPad {
+            // The list and the open file sit side by side. In a narrow window the file covers the list.
+            HStack(spacing: 0) {
+                if sizeClass == .regular || editing == nil {
+                    list.frame(maxWidth: sizeClass == .regular ? 320 : .infinity)
+                }
+                if let editing {
+                    file(editing).id(opened)
+                } else if sizeClass == .regular {
+                    Text("Choose a client")
+                        .foregroundStyle(.brandMuted)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(Color.brandBg.ignoresSafeArea())
+            .alert("Finish this client first", isPresented: $finishFirst) {
+                Button("OK") {}
+            } message: {
+                Text("There are changes that aren't saved. Tap Save or Close in the open file.")
+            }
+        } else {
+            list.sheet(item: $editing, onDismiss: { unsaved = false }) { file($0) }
+        }
+    }
+
+    private var list: some View {
         NavigationStack {
             List(clients.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { ref in
-                Button(ref.name) { Task { await open(ref.id) } }
+                Button(ref.name) {
+                    if unsaved { finishFirst = true } else { Task { await open(ref.id) } }
+                }
+                .listRowBackground(isPad && ref.id == editing?.id ? Color.brandSurfaceElevated : nil)
             }
             .scrollContentBackground(.hidden)
             .background(Color.brandBg.ignoresSafeArea())
             .overlay { if clients.isEmpty { Text(emptyText).foregroundStyle(.brandMuted).padding() } }
             .searchable(text: $search)
             .refreshable { await load() }
-            .toolbar { Button("Add client", systemImage: "plus") { editing = Client() } }
-            .task { await load() }
-            .navigationTitle("Clients")
-            .sheet(item: $editing) { client in
-                ClientSheet(client: client, isNew: !clients.contains { $0.id == client.id }, api: api, save: save, delete: remove)
+            .toolbar {
+                Button("Add client", systemImage: "plus") {
+                    if unsaved { finishFirst = true } else { show(Client()) }
+                }
             }
+            .task { await load() }
+            .reloadOnReturn { await load() }
+            .navigationTitle("Clients")
         }
+    }
+
+    private func file(_ client: Client) -> some View {
+        ClientSheet(
+            client: client,
+            isNew: !clients.contains { $0.id == client.id },
+            api: api,
+            save: save,
+            delete: remove,
+            close: {
+                unsaved = false
+                editing = nil
+            },
+            unsaved: $unsaved
+        )
+    }
+
+    private func show(_ client: Client) {
+        opening = client.id
+        opened += 1
+        editing = client
     }
 
     private func load() async {
@@ -1280,38 +1541,53 @@ private struct ClientsTab: View {
     }
 
     private func open(_ id: String) async {
+        opening = id
         let result = await api("/admin/clients/\(id)", "GET", nil)
-        if result.status == 200 {
-            editing = try? JSONDecoder().decode(Client.self, from: Data(result.body.utf8))
-        }
+        // If you tapped someone else or started typing while this loaded, leave the screen alone.
+        guard result.status == 200, opening == id, !unsaved,
+              let client = try? JSONDecoder().decode(Client.self, from: Data(result.body.utf8)) else { return }
+        show(client)
     }
 
-    private func save(_ client: Client) async -> Bool {
-        guard let data = try? JSONEncoder().encode(client),
-              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        guard await api("/admin/clients/\(client.id)", "PUT", body).status == 200 else { return false }
+    // base is the file as it was opened, so the server can keep changes from your other device.
+    // Returns the saved file, or nil if it didn't save.
+    private func save(_ client: Client, base: Client?) async -> Client? {
+        func json(_ value: Client) -> Any? {
+            (try? JSONEncoder().encode(value)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+        }
+        guard var body = json(client) as? [String: Any] else { return nil }
+        if let base, let original = json(base) { body["base"] = original }
+        let result = await api("/admin/clients/\(client.id)", "PUT", body)
+        guard result.status == 200 else { return nil }
+        let latest = (try? JSONDecoder().decode(ClientSaveReply.self, from: Data(result.body.utf8)))?.client ?? client
         clients.removeAll { $0.id == client.id }
-        clients.append(ClientRef(id: client.id, name: client.name))
+        clients.append(ClientRef(id: client.id, name: latest.name))
         clients.sort { $0.name < $1.name }
-        return true
+        return latest
     }
 
     private func remove(_ client: Client) async {
         if await api("/admin/clients/\(client.id)", "DELETE", nil).status == 200 {
             clients.removeAll { $0.id == client.id }
+            unsaved = false
             editing = nil
         }
     }
+}
+
+private struct ClientSaveReply: Decodable {
+    let client: Client?
 }
 
 private struct ClientSheet: View {
     @State var client: Client
     let isNew: Bool
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
-    let save: (Client) async -> Bool
+    let save: (Client, Client?) async -> Client?
     let delete: (Client) async -> Void
+    let close: () -> Void
+    @Binding var unsaved: Bool
 
-    @Environment(\.dismiss) private var dismiss
     @State private var newVisit = ""
     @State private var saved: Client?
     @State private var signing: ConsentRequest?
@@ -1319,6 +1595,12 @@ private struct ClientSheet: View {
     @State private var visitText = ""
     @State private var failed = false
     @State private var confirmDelete = false
+    @State private var confirmClose = false
+    @State private var saving = false
+
+    private var hasChanges: Bool {
+        !newVisit.isEmpty || (saved != nil && saved != client)
+    }
 
     // "Dec 24, 2026 at 4:29 AM: note" keeps its date when the note is edited.
     private func splitVisit(_ visit: String) -> (date: String, note: String) {
@@ -1331,7 +1613,28 @@ private struct ClientSheet: View {
         var updated = saved ?? client
         updated.visits = client.visits
         Task {
-            if await save(updated) { saved = updated } else { failed = true }
+            if await save(updated, saved) != nil { saved = updated } else { failed = true }
+        }
+    }
+
+    private func saveAll() async {
+        saving = true
+        defer { saving = false }
+        var updated = client
+        if !newVisit.isEmpty {
+            updated.visits.insert("\(Date().formatted(date: .abbreviated, time: .shortened)): \(newVisit)", at: 0)
+        }
+        guard let latest = await save(updated, isNew ? nil : saved) else {
+            failed = true
+            return
+        }
+        // The iPad keeps the file open beside the list.
+        if isPad {
+            client = latest
+            saved = latest
+            newVisit = ""
+        } else {
+            close()
         }
     }
 
@@ -1389,25 +1692,31 @@ private struct ClientSheet: View {
                     }
                 }
                 Button("Delete client", role: .destructive) { confirmDelete = true }
+                    .confirmationDialog("Delete this client for good?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                        Button("Delete", role: .destructive) { Task { await delete(client) } }
+                    }
             }
+            .disabled(saving)
             .navigationTitle(client.name.isEmpty ? "New client" : client.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        Task {
-                            var updated = client
-                            if !newVisit.isEmpty {
-                                updated.visits.insert("\(Date().formatted(date: .abbreviated, time: .shortened)): \(newVisit)", at: 0)
-                            }
-                            if await save(updated) { dismiss() } else { failed = true }
-                        }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") {
+                        if hasChanges { confirmClose = true } else { close() }
                     }
-                    .disabled(client.name.isEmpty)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "Saving..." : "Save") { Task { await saveAll() } }
+                        .disabled(client.name.isEmpty || saving || !hasChanges)
                 }
             }
             .task { if saved == nil { saved = client } }
+            .onChange(of: hasChanges, initial: true) { _, now in unsaved = now }
+            .interactiveDismissDisabled(hasChanges)
+            .alert("Close without saving?", isPresented: $confirmClose) {
+                Button("Close without saving", role: .destructive) { close() }
+                Button("Keep editing", role: .cancel) {}
+            }
             .fullScreenCover(item: $signing) { request in
                 ConsentSigningView(request: request, api: api) { photos, consents in
                     client.photoPermission = photos
@@ -1433,9 +1742,6 @@ private struct ClientSheet: View {
                 Button("OK") {}
             } message: {
                 Text("Your changes are still here. Check Settings for the reason.")
-            }
-            .confirmationDialog("Delete this client for good?", isPresented: $confirmDelete, titleVisibility: .visible) {
-                Button("Delete", role: .destructive) { Task { await delete(client) } }
             }
         }
     }
@@ -1497,7 +1803,7 @@ private struct TodayTab: View {
 
     var body: some View {
         NavigationStack {
-            List {
+            ColumnLists {
                 Section {
                     HStack(spacing: 16) {
                         amount(expected)
@@ -1535,6 +1841,7 @@ private struct TodayTab: View {
                         Text("No more clients today.")
                     }
                 }
+            } right: {
                 Section("Today's schedule") {
                     if today.isEmpty { Text("Nothing booked.") }
                     ForEach(today) { item in
@@ -1557,6 +1864,7 @@ private struct TodayTab: View {
                 }.value
             }
             .task(id: today.map(\.uid)) { await load() }
+            .reloadOnReturn { await load() }
             .fullScreenCover(item: $signing) { request in
                 ConsentSigningView(request: request, api: api) { _, _ in Task { await load() } }
             }
@@ -1672,12 +1980,12 @@ private struct WebsiteEditor: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button("Add to list") {
-                        site?.added.append(.init(category: category, label: name, price: Double(price) ?? 0, calLink: link))
+                        site?.added.append(.init(category: category, label: name, price: dollars(price) ?? 0, calLink: link))
                         name = ""
                         price = ""
                         link = ""
                     }
-                    .disabled(name.isEmpty || Double(price) == nil || link.isEmpty)
+                    .disabled(name.isEmpty || dollars(price) == nil || link.isEmpty)
                 }
                 HStack {
                     Button("Publish") {
@@ -1724,7 +2032,7 @@ private struct WebsiteEditor: View {
         guard let site else { return }
         var changed: [String: Double] = [:]
         for service in site.services {
-            if let value = Double(prices[service.name] ?? ""), value != service.price {
+            if let value = dollars(prices[service.name] ?? ""), value != service.price {
                 changed[service.name] = value
             }
         }
@@ -1784,6 +2092,10 @@ private struct AddressSettings: View {
             }
             Section {
                 Button("Create shortcut link") { confirmLink = true }
+                    .confirmationDialog("Create a new link? An earlier one will stop working.", isPresented: $confirmLink, titleVisibility: .visible) {
+                        Button("Create link") { Task { await createLink() } }
+                        Button("Cancel", role: .cancel) {}
+                    }
                 if !link.isEmpty {
                     Button("Copy link") {
                         UIPasteboard.general.string = link
@@ -1802,10 +2114,6 @@ private struct AddressSettings: View {
         .navigationTitle("Address and texts")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
-        .confirmationDialog("Create a new link? An earlier one will stop working.", isPresented: $confirmLink, titleVisibility: .visible) {
-            Button("Create link") { Task { await createLink() } }
-            Button("Cancel", role: .cancel) {}
-        }
     }
 
     @State private var copied = false
@@ -1890,11 +2198,11 @@ private struct MoneyTab: View {
 
     var body: some View {
         NavigationStack {
-            List {
+            ColumnLists {
                 if summary == nil && !message.isEmpty {
                     Text("Money isn't loading. Details are in Settings.").foregroundStyle(.brandMuted)
                 }
-                                if let s = summary {
+                if let s = summary {
                     let other = s.income.reduce(0) { $0 + $1.cents }
                     Section("This year") {
                         LabeledContent("Stripe, after refunds", value: money(s.stripeCents))
@@ -1911,6 +2219,7 @@ private struct MoneyTab: View {
                         }
                     }
                 }
+            } right: {
                 Section {
                     TextField("Amount (USD)", text: $amount).keyboardType(.decimalPad)
                     Picker("Paid by", selection: $method) {
@@ -1918,7 +2227,7 @@ private struct MoneyTab: View {
                     }
                     TextField("Note (optional)", text: $note)
                     Button("Save payment") { Task { await addIncome() } }
-                        .disabled(busy || Double(amount) == nil)
+                        .disabled(busy || (dollars(amount) ?? 0) <= 0)
                 } header: {
                     Text("Log a payment")
                 } footer: {
@@ -1955,6 +2264,7 @@ private struct MoneyTab: View {
             .navigationTitle("Money")
             .refreshable { await load() }
             .task { await load() }
+            .reloadOnReturn { await load() }
             .alert("Refund payment?", isPresented: Binding(get: { refunding != nil }, set: { if !$0 { refunding = nil } }), presenting: refunding) { p in
                 TextField("Amount", text: $refundAmount).keyboardType(.decimalPad)
                 Button("Refund", role: .destructive) { Task { await refund(p) } }
@@ -1978,10 +2288,10 @@ private struct MoneyTab: View {
     }
 
     private func addIncome() async {
-        guard let dollars = Double(amount), dollars > 0 else { return }
+        guard let paid = dollars(amount), paid > 0 else { return }
         busy = true
         defer { busy = false }
-        let result = await api("/admin/income", "POST", ["amountCents": Int((dollars * 100).rounded()), "method": method, "note": note])
+        let result = await api("/admin/income", "POST", ["amountCents": Int((paid * 100).rounded()), "method": method, "note": note])
         guard result.status == 201 else { message = "Not saved (HTTP \(result.status)) \(result.body)"; return }
         amount = ""
         note = ""
@@ -1998,10 +2308,10 @@ private struct MoneyTab: View {
     }
 
     private func refund(_ p: MoneySummary.Payment) async {
-        guard let dollars = Double(refundAmount), dollars > 0 else { message = "Enter a refund amount"; return }
+        guard let back = dollars(refundAmount), back > 0 else { message = "Enter a refund amount"; return }
         busy = true
         defer { busy = false }
-        let result = await api("/admin/refunds", "POST", ["chargeId": p.id, "amountCents": Int((dollars * 100).rounded()), "refundedCents": p.refundedCents])
+        let result = await api("/admin/refunds", "POST", ["chargeId": p.id, "amountCents": Int((back * 100).rounded()), "refundedCents": p.refundedCents])
         if result.status == 200 {
             await load()
         } else {
@@ -2395,6 +2705,7 @@ private struct ReceiptsTab: View {
     let onUpdateLog: (ReceiptLogEntry) -> Void
     let onDeleteLog: (ReceiptLogEntry) -> Void
     let loadPhoto: @MainActor (ReceiptLogEntry) async -> UIImage?
+    let refresh: @MainActor () async -> Void
 
     @FocusState private var focusedField: ReceiptField?
     @State private var editingEntry: ReceiptLogEntry?
@@ -2424,7 +2735,7 @@ private struct ReceiptsTab: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                Columns {
                     if !logs.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("This year: \(sum(thisYear.map(\.total))) spent")
@@ -2539,7 +2850,11 @@ private struct ReceiptsTab: View {
                         }
                         .brandProminentButton()
                         .tint(.brandPink)
-                        .disabled(isSavingReceipt)
+                        .disabled(isSavingReceipt || unreadable(total) || unreadable(tax))
+
+                        if unreadable(total) || unreadable(tax) {
+                            Text("Enter the total and tax as numbers, like 12.50.").font(.footnote).foregroundStyle(.brandPink)
+                        }
 
                     }
                     .padding()
@@ -2548,7 +2863,7 @@ private struct ReceiptsTab: View {
                         RoundedRectangle(cornerRadius: 26)
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
-
+                } right: {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Logged Receipts (\(logs.count))")
                             .font(.headline)
@@ -2586,7 +2901,7 @@ private struct ReceiptsTab: View {
                                             .foregroundStyle(.brandPink)
                                     } else if entry.serverId == nil {
                                         // Failed in an older version, which didn't keep the photo.
-                                        Button("Only on this phone. Back it up") { onUpdateLog(entry) }
+                                        Button("Only on this device. Back it up") { onUpdateLog(entry) }
                                             .font(.caption)
                                             .tint(.brandPink)
                                     }
@@ -2642,8 +2957,9 @@ private struct ReceiptsTab: View {
                 focusedField = nil
             }
             .navigationTitle("Receipts")
-            .sheet(isPresented: $showCamera) {
-                CameraPickerView(image: $capturedPhoto)
+            .refreshable { await Task { await refresh() }.value }
+            .fullScreenCover(isPresented: $showCamera) {
+                CameraPickerView(image: $capturedPhoto).ignoresSafeArea()
             }
             .sheet(item: $photoEntry) { entry in
                 ReceiptPhotoSheet(entry: entry, loadPhoto: loadPhoto)
@@ -2757,6 +3073,7 @@ private struct ReceiptEditSheet: View {
                         onSave(entry)
                         dismiss()
                     }
+                    .disabled(unreadable(entry.total) || unreadable(entry.taxPaid))
                 }
             }
         }
