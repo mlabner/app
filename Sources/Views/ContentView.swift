@@ -1461,6 +1461,7 @@ private struct SiteConfig: Decodable {
     var added: [Added]
     var hours: String
     var announcement: String
+    var announcementTitle: String?
 }
 
 private struct WebsiteEditor: View {
@@ -1474,12 +1475,15 @@ private struct WebsiteEditor: View {
     @State private var price = ""
     @State private var link = ""
     @State private var result = ""
+    @State private var publishCount = 0
 
     var body: some View {
         Form {
             if let current = site {
                 Section("Announcement") {
-                    TextField("Leave empty for none", text: Binding(get: { site?.announcement ?? "" }, set: { site?.announcement = $0 }), axis: .vertical)
+                    TextField("Heading (Announcement if empty)", text: Binding(get: { site?.announcementTitle ?? "" }, set: { site?.announcementTitle = $0 }))
+                        .submitLabel(.done)
+                    TextField("Message, leave empty for none", text: Binding(get: { site?.announcement ?? "" }, set: { site?.announcement = $0 }), axis: .vertical)
                 }
                 Section("Hours shown on the site") {
                     TextField("Leave empty to keep current", text: Binding(get: { site?.hours ?? "" }, set: { site?.hours = $0 }))
@@ -1495,6 +1499,9 @@ private struct WebsiteEditor: View {
                                 TextField("$", text: Binding(get: { prices[service.name] ?? "" }, set: { prices[service.name] = $0 }))
                                     .keyboardType(.decimalPad)
                                     .frame(width: 60)
+                            } else {
+                                // Same width as a price, so every switch lines up.
+                                Color.clear.frame(width: 60, height: 1)
                             }
                         }
                     }
@@ -1520,11 +1527,26 @@ private struct WebsiteEditor: View {
                     }
                     .disabled(name.isEmpty || Double(price) == nil || link.isEmpty)
                 }
-                Button("Publish") { Task { await publish() } }
+                HStack {
+                    Button("Publish") {
+                        dismissKeyboard()
+                        Task { await publish() }
+                    }
+                    Spacer()
+                    if !result.isEmpty {
+                        Text(result).foregroundStyle(.brandMuted).transition(.opacity)
+                    }
+                }
             } else {
-                Text("Loading...")
+                Text(result.isEmpty ? "Loading..." : result)
             }
-            if !result.isEmpty { Text(result) }
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { dismissKeyboard() }
+            }
         }
         .navigationTitle("Website")
         .task { if site == nil { await load() } }
@@ -1559,10 +1581,22 @@ private struct WebsiteEditor: View {
             "hidden": Array(hidden),
             "added": site.added.map { ["category": $0.category, "label": $0.label, "price": $0.price, "calLink": $0.calLink] },
             "hours": site.hours,
-            "announcement": site.announcement
+            "announcement": site.announcement,
+            "announcementTitle": site.announcementTitle ?? ""
         ]
         let reply = await api("/admin/site", "PUT", body)
-        result = reply.status == 200 ? "Published. The site updates in about a minute." : "Not published. Check Settings."
+        publishCount += 1
+        let thisPublish = publishCount
+        guard reply.status == 200 else {
+            // Stays up, so a failed publish is never missed.
+            withAnimation { result = "Not published. Check Settings." }
+            return
+        }
+        withAnimation { result = "Published" }
+        try? await Task.sleep(for: .seconds(3))
+        if thisPublish == publishCount {
+            withAnimation(.easeOut(duration: 0.6)) { result = "" }
+        }
     }
 }
 
