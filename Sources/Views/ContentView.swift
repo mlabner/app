@@ -94,6 +94,21 @@ private enum AppTab: Hashable {
     case today, bookings, receipts, money, clients
 }
 
+private struct ReceiptPage: Decodable {
+    struct Item: Decodable {
+        let id: String
+        let createdAt: String?
+        let vendor: String
+        let total: String
+        let taxPaid: String
+        let category: String
+        let needsUseTaxReview: Bool
+        let photoKey: String?
+    }
+    let receipts: [Item]
+    let cursor: String?
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("workerBaseURL") private var workerBaseURL = "https://estheticsbymiquel.cb4vzq9scc.workers.dev"
@@ -141,6 +156,10 @@ struct ContentView: View {
                     tokenInput = ""
                     dismissKeyboard()
                     statusMessage = "Saved Worker token to Keychain"
+                    Task {
+                        await loadBookings()
+                        await restoreReceipts()
+                    }
                 },
                 onUploadIndexHTML: { fileURL in
                     Task { await uploadIndexHTML(from: fileURL) }
@@ -243,6 +262,7 @@ struct ContentView: View {
             if bookings.isEmpty {
                 await loadBookings()
             }
+            await restoreReceipts()
         }
     }
 
@@ -285,7 +305,6 @@ struct ContentView: View {
                 return
             }
             applyNoShowWindowSelection(decoded.bookings)
-            statusMessage = "Loaded \(decoded.bookings.count) bookings"
         } catch {
             matchBanner = "Bookings aren't loading. Details are in Settings."
             statusMessage = "Error: \(error.localizedDescription)"
@@ -334,7 +353,6 @@ struct ContentView: View {
         guard result.status == 200,
               let json = try? JSONSerialization.jsonObject(with: Data(result.body.utf8)) as? [String: Any],
               let slots = json["slots"] as? [String] else { return nil }
-        statusMessage = "Ready"
         let parser = ISO8601DateFormatter()
         parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let plain = ISO8601DateFormatter()
@@ -357,6 +375,42 @@ struct ContentView: View {
         }
 
         await callWorker(path: "/admin/no-show", method: "POST", body: payload)
+    }
+
+    // Adds receipts saved on the server that this phone doesn't have, such as after a reinstall.
+    private func restoreReceipts() async {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var cursor: String?
+        repeat {
+            var path = "/admin/receipts"
+            if let next = cursor?.addingPercentEncoding(withAllowedCharacters: .alphanumerics) { path += "?cursor=\(next)" }
+            let result = await callWorker(path: path, method: "GET", body: nil)
+            guard result.status == 200,
+                  let page = try? JSONDecoder().decode(ReceiptPage.self, from: Data(result.body.utf8)) else { return }
+            let known = Set(receiptLogs.compactMap(\.serverId))
+            var missing: [ReceiptLogEntry] = []
+            for item in page.receipts where !known.contains(item.id) {
+                missing.append(ReceiptLogEntry(
+                    id: UUID(),
+                    serverId: item.id,
+                    timestamp: item.createdAt.flatMap { parser.date(from: $0) } ?? Date(),
+                    vendor: item.vendor.isEmpty ? "Unknown Vendor" : item.vendor,
+                    total: item.total.isEmpty ? "0.00" : item.total,
+                    taxPaid: item.taxPaid.isEmpty ? "0.00" : item.taxPaid,
+                    category: item.category,
+                    needsUseTaxReview: item.needsUseTaxReview,
+                    hasPhoto: item.photoKey != nil,
+                    httpStatus: 200,
+                    serverResponse: ""
+                ))
+            }
+            if !missing.isEmpty {
+                receiptLogs = (receiptLogs + missing).sorted { $0.timestamp > $1.timestamp }
+                ReceiptLogStore.save(receiptLogs)
+            }
+            cursor = page.cursor
+        } while cursor != nil
     }
 
     private func saveReceipt() async {
@@ -399,6 +453,7 @@ struct ContentView: View {
             httpStatus: result.status,
             serverResponse: result.body
         )
+        if let serverId { receiptLogs.removeAll { $0.serverId == serverId } }
         receiptLogs.insert(entry, at: 0)
         ReceiptLogStore.save(receiptLogs)
 
@@ -464,7 +519,7 @@ struct ContentView: View {
         do {
             let data = try Data(contentsOf: fileURL)
             let base64 = data.base64EncodedString()
-            await callWorker(
+            let result = await callWorker(
                 path: "/admin/website/index",
                 method: "POST",
                 body: [
@@ -474,6 +529,7 @@ struct ContentView: View {
                     "message": "Update index.html via iOS app"
                 ]
             )
+            if (200...299).contains(result.status) { statusMessage = "Website file uploaded" }
         } catch {
             statusMessage = "Failed to read file: \(error.localizedDescription)"
         }
@@ -551,11 +607,16 @@ struct ContentView: View {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let text = String(data: data, encoding: .utf8) ?? ""
-            statusMessage = (200...299).contains(code) ? "Ready" : "HTTP \(code): \(text)"
+            // A later success must not erase the last problem, so it's stamped with the time.
+            if !(200...299).contains(code) {
+                statusMessage = "\(Date().formatted(date: .omitted, time: .shortened)): HTTP \(code): \(text)"
+            }
             return (code, text)
         } catch {
             let msg = "Error: \(error.localizedDescription)"
-            statusMessage = msg
+            if (error as? URLError)?.code != .cancelled {
+                statusMessage = "\(Date().formatted(date: .omitted, time: .shortened)): \(msg)"
+            }
             return (0, msg)
         }
     }
@@ -732,6 +793,7 @@ private struct ClientsTab: View {
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
 
     @State private var clients: [ClientRef] = []
+    @State private var emptyText = "Loading..."
     @State private var search = ""
     @State private var editing: Client?
 
@@ -740,6 +802,7 @@ private struct ClientsTab: View {
             List(clients.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { ref in
                 Button(ref.name) { Task { await open(ref.id) } }
             }
+            .overlay { if clients.isEmpty { Text(emptyText).foregroundStyle(.brandMuted).padding() } }
             .searchable(text: $search)
             .refreshable { await load() }
             .toolbar { Button("Add client", systemImage: "plus") { editing = Client() } }
@@ -756,6 +819,9 @@ private struct ClientsTab: View {
         let result = await api("/admin/clients", "GET", nil)
         if let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) {
             clients = reply.clients.sorted { $0.name < $1.name }
+            emptyText = "No clients yet. They're added when someone books."
+        } else if !Task.isCancelled {
+            emptyText = "Clients aren't loading. Details are in Settings."
         }
     }
 
@@ -807,7 +873,7 @@ private struct ClientSheet: View {
                 Section("Before every service") {
                     TextField("Allergies and skin conditions", text: $client.allergies, axis: .vertical)
                     TextField("Medications (retinoids, etc.)", text: $client.medications, axis: .vertical)
-                    Toggle("Signed consent form", isOn: $client.consentSigned)
+                    Toggle("Consent given", isOn: $client.consentSigned)
                     Toggle("Photos allowed", isOn: $client.photoPermission)
                 }
                 Section("Lash map and peel notes") {
@@ -927,14 +993,14 @@ private struct TodayTab: View {
 
     @ViewBuilder private func flags(_ status: DayStatus) -> some View {
         if status.hasCard && status.consentSigned {
-            Text("Card and consent on file").foregroundStyle(.green)
+            Text("Card and consent on file").foregroundStyle(.brandMuted)
         } else {
             VStack(alignment: .leading) {
                 if !status.hasCard { Text("No card saved") }
                 if status.clientId == nil { Text("No client file") }
-                else if !status.consentSigned { Text("Consent not signed") }
+                else if !status.consentSigned { Text("No consent yet") }
             }
-            .foregroundStyle(.orange)
+            .foregroundStyle(.brandPink)
         }
     }
 
@@ -1120,11 +1186,14 @@ private struct MoneyTab: View {
     var body: some View {
         NavigationStack {
             List {
+                if summary == nil && !message.isEmpty {
+                    Text("Money isn't loading. Details are in Settings.").foregroundStyle(.brandMuted)
+                }
                                 if let s = summary {
                     let other = s.income.reduce(0) { $0 + $1.cents }
                     Section("This year") {
                         LabeledContent("Stripe, after refunds", value: money(s.stripeCents))
-                        LabeledContent("Cash, Venmo, other", value: money(other))
+                        LabeledContent("Cash and payment apps", value: money(other))
                         LabeledContent("Expenses (receipts)", value: money(expenseCents))
                         LabeledContent("Left, before fees and taxes", value: money(s.stripeCents + other - expenseCents))
                         if s.incomplete { Text("Stripe total is partial: too many payments to load.") }
@@ -1137,17 +1206,21 @@ private struct MoneyTab: View {
                         }
                     }
                 }
-                Section("Log cash or Venmo") {
+                Section {
                     TextField("Amount (USD)", text: $amount).keyboardType(.decimalPad)
                     Picker("Paid by", selection: $method) {
-                        ForEach(["Cash", "Venmo", "Other"], id: \.self) { Text($0) }
+                        ForEach(["Cash", "Zelle", "Cash App", "Apple Pay", "Other"], id: \.self) { Text($0) }
                     }
                     TextField("Note (optional)", text: $note)
                     Button("Save payment") { Task { await addIncome() } }
                         .disabled(busy || Double(amount) == nil)
+                } header: {
+                    Text("Log a payment")
+                } footer: {
+                    Text("Card and Apple Pay payments taken through Stripe are already counted.")
                 }
                 if let s = summary {
-                    Section("Cash and Venmo (swipe to delete)") {
+                    Section("Logged payments (swipe to delete)") {
                         ForEach(s.income) { i in
                             LabeledContent("\(i.method) \(shortDate(i.date)) \(i.note)", value: money(i.cents))
                                 .swipeActions {
@@ -1195,7 +1268,7 @@ private struct MoneyTab: View {
             summary = decoded
             message = ""
         } else {
-            message = "Couldn't load money"
+            if !Task.isCancelled { message = "Couldn't load money" }
         }
     }
 
@@ -1606,7 +1679,7 @@ private struct ReceiptsTab: View {
                                     HStack {
                                         Text("\(entry.timestamp.formatted(date: .abbreviated, time: .shortened))")
                                             .font(.caption2)
-                                            .foregroundStyle(entry.httpStatus == 200 || entry.httpStatus == 201 ? .green : .orange)
+                                            .foregroundStyle(entry.httpStatus == 200 || entry.httpStatus == 201 ? .brandMuted : .brandPink)
                                         Spacer()
                                         Button {
                                             editingEntry = entry
@@ -1709,6 +1782,33 @@ private struct OpsTab: View {
     let onUploadIndexHTML: (URL) -> Void
 
     @State private var showFileImporter = false
+    @State private var confirmQuestions = false
+    @State private var addingQuestions = false
+    @State private var questionsResult = ""
+
+    private func addQuestions() async {
+        struct Reply: Decodable { let total: Int; let next: Int?; let failed: [String] }
+        addingQuestions = true
+        defer { addingQuestions = false }
+        questionsResult = "Adding questions..."
+        var offset: Int? = 0
+        var total = 0
+        var failed: [String] = []
+        while let current = offset {
+            let result = await api("/admin/cal-questions", "POST", ["offset": current])
+            guard result.status == 200,
+                  let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else {
+                questionsResult = "Stopped before finishing. It's safe to tap again. \(result.body)"
+                return
+            }
+            total = reply.total
+            failed += reply.failed
+            offset = reply.next
+        }
+        questionsResult = failed.isEmpty
+            ? "Questions are on all \(total) booking links."
+            : "Done on \(total - failed.count) of \(total). Problems:\n" + failed.joined(separator: "\n")
+    }
 
     var body: some View {
         NavigationStack {
@@ -1721,6 +1821,24 @@ private struct OpsTab: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    Button { confirmQuestions = true } label: {
+                        Label("Add client questions to Cal.com", systemImage: "list.clipboard")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    .disabled(addingQuestions)
+                    .confirmationDialog(
+                        "Add phone, allergies, medications, photo permission and consent to every booking link?",
+                        isPresented: $confirmQuestions,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Add questions") { Task { await addQuestions() } }
+                        Button("Cancel", role: .cancel) {}
+                    }
+                    if !questionsResult.isEmpty {
+                        Text(questionsResult).font(.footnote).foregroundStyle(.brandMuted)
                     }
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Cloudflare Worker Connection")
