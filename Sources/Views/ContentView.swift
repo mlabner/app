@@ -1615,6 +1615,65 @@ private func problemText(_ body: String) -> String {
     return await UIApplication.shared.open(url)
 }
 
+// Opens another app by its ID. Apple has no public way to do this, so it uses a hidden one,
+// which is fine outside the App Store. Returns false if this app is still on screen afterwards.
+@MainActor private func openApp(id: String) async -> Bool {
+    let getWorkspace = NSSelectorFromString("defaultWorkspace")
+    let open = NSSelectorFromString("openApplicationWithBundleID:")
+    guard let type = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
+          type.responds(to: getWorkspace),
+          let workspace = type.perform(getWorkspace)?.takeUnretainedValue() as? NSObject,
+          workspace.responds(to: open), let code = workspace.method(for: open) else { return false }
+    typealias Open = @convention(c) (NSObject, Selector, NSString) -> Bool
+    guard unsafeBitCast(code, to: Open.self)(workspace, open, id as NSString) else { return false }
+    try? await Task.sleep(for: .seconds(1.5))
+    return UIApplication.shared.applicationState != .active
+}
+
+// Opens one of the Stripe apps. If the iPhone won't allow it, a shortcut does it instead.
+private struct OpenAppButton: View {
+    let title: String
+    let icon: String
+    let appName: String
+    let appID: String
+    @AppStorage private var useShortcut: Bool
+    @State private var failed = false
+    @State private var opening = false
+
+    init(_ title: String, icon: String, appName: String, appID: String) {
+        self.title = title
+        self.icon = icon
+        self.appName = appName
+        self.appID = appID
+        _useShortcut = AppStorage(wrappedValue: false, "shortcut-\(appID)")
+    }
+
+    var body: some View {
+        Button(title, systemImage: icon) { Task { await tap() } }
+            .disabled(opening)
+            .alert("\(appName) didn't open", isPresented: $failed) {
+                Button("Use the shortcut") { Task { useShortcut = await runShortcut() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Check that it's installed. If it is, make a shortcut named \(title) with the Open App action set to \(appName), then tap Use the shortcut.")
+            }
+    }
+
+    private func tap() async {
+        opening = true
+        defer { opening = false }
+        if useShortcut, await runShortcut() { return }
+        failed = !(await openApp(id: appID))
+    }
+
+    private func runShortcut() async -> Bool {
+        var link = URLComponents(string: "shortcuts://run-shortcut")
+        link?.queryItems = [URLQueryItem(name: "name", value: title)]
+        guard let url = link?.url else { return false }
+        return await UIApplication.shared.open(url)
+    }
+}
+
 private struct PunchDots: View {
     let count: Int
     let visits: Int
@@ -2053,6 +2112,9 @@ private struct TodayTab: View {
                         Text("Expected leaves out \(unpriced) booking\(unpriced == 1 ? "" : "s") with no set price.")
                     }
                 }
+                Section {
+                    OpenAppButton("Take payment", icon: "creditcard", appName: "Stripe Terminal", appID: "com.stripe.standalonepos.ios")
+                }
                 Section("Next client") {
                     if let next {
                         Text(next.clientName ?? next.title).font(.title2.bold())
@@ -2482,6 +2544,9 @@ private struct MoneyTab: View {
     var body: some View {
         NavigationStack {
             ColumnLists {
+                Section {
+                    OpenAppButton("Open dashboard", icon: "chart.bar", appName: "Stripe Dashboard", appID: "com.stripe.dashboard")
+                }
                 if summary == nil && !message.isEmpty {
                     Text("Money isn't loading. Details are in Settings.").foregroundStyle(.brandMuted)
                 }
