@@ -333,7 +333,6 @@ struct ContentView: View {
     // Bookings state
     @State private var bookings: [BookingItem] = []
     @State private var selectedBookingUID = ""
-    @State private var noShowFeeDollars = ""
     @State private var matchBanner = "Tap Refresh Bookings to load today's schedule."
     @State private var isLoadingBookings = false
     @State private var isChargingNoShow = false
@@ -407,7 +406,6 @@ struct ContentView: View {
             BookingsTab(
                 bookings: $bookings,
                 selectedBookingUID: $selectedBookingUID,
-                noShowFeeDollars: $noShowFeeDollars,
                 matchBanner: matchBanner,
                 isLoadingBookings: isLoadingBookings,
                 isChargingNoShow: isChargingNoShow,
@@ -534,7 +532,7 @@ struct ContentView: View {
     }
 
     // Quiet: updates the list when you return to the app, without touching the
-    // selected booking or a fee you were typing.
+    // booking you selected.
     private func loadBookings(quiet: Bool = false) async {
         guard let base = normalizedBaseURL() else {
             matchBanner = "Add your address in Settings."
@@ -560,7 +558,7 @@ struct ContentView: View {
             }
 
             let decoded = try JSONDecoder().decode(BookingsResponse.self, from: data)
-            if quiet {
+            if quiet && decoded.bookings.contains(where: { $0.uid == selectedBookingUID }) {
                 setBookings(decoded.bookings)
                 return
             }
@@ -576,7 +574,7 @@ struct ContentView: View {
         let cal = Calendar.current
 
         let candidates = items
-            .filter { cal.isDateInToday($0.startTime) && $0.pending != true }
+            .filter { cal.isDateInToday($0.startTime) && $0.pending != true && $0.absent != true }
             .compactMap { item -> (BookingItem, TimeInterval)? in
                 let elapsed = now.timeIntervalSince(item.startTime)
                 guard elapsed >= 15 * 60 && elapsed <= 30 * 60 else { return nil }
@@ -588,13 +586,7 @@ struct ContentView: View {
 
         let match = candidates.first?.0
         selectedBookingUID = match?.uid ?? ""
-        noShowFeeDollars = halfFee(match?.priceCents)
-        if let match {
-            let mins = Int(now.timeIntervalSince(match.startTime) / 60)
-            matchBanner = "Auto-selected \(match.clientName ?? match.title) (\(mins)m past start)"
-        } else {
-            matchBanner = "No one is 15–30m late. Tap an appointment to select it."
-        }
+        matchBanner = match == nil ? "No one is 15–30m late. Tap an appointment to select it." : "Tap an appointment to select it."
     }
 
     private func runBookingAction(_ path: String, _ body: [String: Any]) async {
@@ -624,30 +616,36 @@ struct ContentView: View {
         return slots.compactMap { parser.date(from: $0) ?? plain.date(from: $0) }
     }
 
+    // Marks the no-show, then charges the 50% fee saved with the booking.
     private func chargeNoShow() async {
-        dismissKeyboard()
-        guard !selectedBookingUID.isEmpty else {
-            statusMessage = "Tap a booking first"
-            return
-        }
-        let typedFee = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines)
-        var payload: [String: Any] = ["bookingUid": selectedBookingUID]
-        if !typedFee.isEmpty {
-            // Never fall back to the saved fee when a typed one can't be read.
-            guard let fee = dollars(typedFee), fee > 0 else {
-                statusMessage = "The fee has to be a number, like 40. Nothing was charged."
-                return
-            }
-            payload["amountCents"] = Int((fee * 100).rounded())
-        }
+        guard !isChargingNoShow, let item = bookings.first(where: { $0.uid == selectedBookingUID }) else { return }
         isChargingNoShow = true
         defer { isChargingNoShow = false }
 
-        let result = await callWorker(path: "/admin/no-show", method: "POST", body: payload)
+        // An appointment that hasn't started is a late cancellation, not a no-show.
+        var marked = item.absent == true
+        if !marked, item.startTime < Date(), let email = item.email {
+            let mark = await callWorker(path: "/admin/bookings/\(item.uid)/absent", method: "POST", body: ["email": email])
+            guard (200...299).contains(mark.status) else {
+                bookingNote = "Nothing was charged, because it couldn't be marked as a no-show. "
+                    + (mark.status == 0 ? "There was no answer. Try again." : problemText(mark.body))
+                return
+            }
+            marked = true
+        }
+
+        let result = await callWorker(path: "/admin/no-show", method: "POST", body: ["bookingUid": item.uid])
+        let prefix = marked ? "Marked as a no-show" : ""
         switch result.status {
-        case 200...299: bookingNote = "The no-show fee was charged."
-        case 0: bookingNote = "No answer. Check your payments in Money before you try again."
-        default: bookingNote = problemText(result.body)
+        case 200...299:
+            bookingNote = marked ? "\(prefix), and the 50% fee was charged." : "The 50% fee was charged."
+            await loadBookings() // clears the selection
+        case 0:
+            bookingNote = (marked ? "\(prefix), but the charge got no answer. " : "No answer. ") + "Check your payments in Money before you try again."
+            await loadBookings(quiet: true)
+        default:
+            bookingNote = (marked ? "\(prefix), but the fee wasn't charged. " : "") + problemText(result.body)
+            await loadBookings(quiet: true)
         }
     }
 
@@ -978,7 +976,6 @@ private func bookingTime(_ item: BookingItem) -> String {
 private struct BookingsTab: View {
     @Binding var bookings: [BookingItem]
     @Binding var selectedBookingUID: String
-    @Binding var noShowFeeDollars: String
     let matchBanner: String
     let isLoadingBookings: Bool
     let isChargingNoShow: Bool
@@ -991,22 +988,42 @@ private struct BookingsTab: View {
     let openSettings: () -> Void
 
     @State private var confirmCharge = false
+    @State private var checkingFee = false
+    @State private var feeCents: Int?
 
     // Found by the booking's own ID, because two clients can have the same name.
     private var selected: BookingItem? {
         bookings.first { $0.uid == selectedBookingUID }
     }
 
-    private var feeProblem: Bool {
-        let typed = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !typed.isEmpty && (dollars(typed) ?? 0) <= 0
+    private var banner: String {
+        guard let selected else { return matchBanner }
+        let minutes = Int(Date().timeIntervalSince(selected.startTime) / 60)
+        if minutes < 0 { return "This appointment hasn't started yet." }
+        return (15...30).contains(minutes) ? "\(minutes)m past start." : "Selected. Check the name before you charge."
     }
 
     private var chargeSummary: String {
         guard let selected else { return "Charge the fee?" }
         let who = "\(selected.clientName ?? selected.title) (\(bookingTime(selected)))"
-        let fee = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "the saved 50% fee" : "$\(cleanAmount(noShowFeeDollars))"
-        return "Charge \(fee) to \(who)?"
+        let fee = feeCents.map { money($0) } ?? "the 50% fee"
+        return selected.startTime < Date()
+            ? "Mark \(who) as a no-show and charge \(fee)?"
+            : "Charge \(fee) to \(who)? It hasn't started yet, so it won't be marked as a no-show."
+    }
+
+    // Looks up the amount first, so you see exactly what will be charged.
+    private func askToCharge() async {
+        guard let item = selected else { return }
+        checkingFee = true
+        defer { checkingFee = false }
+        let reply = await api("/admin/day", "POST", ["bookings": [
+            ["uid": item.uid, "name": item.clientName ?? "", "email": item.email ?? "", "title": item.title]
+        ]])
+        let price = (try? JSONDecoder().decode(DayReply.self, from: Data(reply.body.utf8)))?.results.first?.priceCents
+        feeCents = price.map { Int((Double($0) / 2).rounded()) }
+        // Another booking may have been tapped while that loaded.
+        if selected?.uid == item.uid { confirmCharge = true }
     }
 
     var body: some View {
@@ -1032,7 +1049,7 @@ private struct BookingsTab: View {
                                 }
                             }
                         }
-                        Text(matchBanner)
+                        Text(banner)
                             .font(.subheadline)
                             .foregroundStyle(.brandMuted)
 
@@ -1046,7 +1063,6 @@ private struct BookingsTab: View {
                                 Spacer()
                                 Button("Clear selection", systemImage: "xmark.circle.fill") {
                                     selectedBookingUID = ""
-                                    noShowFeeDollars = ""
                                 }
                                 .labelStyle(.iconOnly)
                                 .foregroundStyle(.brandMuted)
@@ -1059,17 +1075,9 @@ private struct BookingsTab: View {
                         .padding(.vertical, 8)
                         .background(Color.brandBg, in: RoundedRectangle(cornerRadius: 8))
 
-                        TextField("50% Fee Override (USD, optional)", text: $noShowFeeDollars)
-                            .textFieldStyle(.roundedBorder)
-                            .keyboardType(.decimalPad)
-
-                        if feeProblem {
-                            Text("Enter the fee as a number, like 40.").font(.footnote).foregroundStyle(.brandPink)
-                        }
-
-                        Button { confirmCharge = true } label: {
+                        Button { Task { await askToCharge() } } label: {
                             HStack {
-                                if isChargingNoShow { ProgressView().tint(.brandBg) }
+                                if isChargingNoShow || checkingFee { ProgressView().tint(.brandBg) }
                                 Text("Charge 50% No-Show Fee")
                                     .fontWeight(.semibold)
                             }
@@ -1079,7 +1087,7 @@ private struct BookingsTab: View {
                         }
                         .brandProminentButton()
                         .tint(.brandPink)
-                        .disabled(selected == nil || isChargingNoShow || feeProblem)
+                        .disabled(selected == nil || isChargingNoShow || checkingFee)
                         .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
                             Button("Charge card", role: .destructive, action: onChargeNoShow)
                             Button("Cancel", role: .cancel) {}
@@ -1095,7 +1103,6 @@ private struct BookingsTab: View {
                     ScheduleSection(
                         bookings: bookings,
                         selectedUID: $selectedBookingUID,
-                        fee: $noShowFeeDollars,
                         onAction: onAction,
                         loadSlots: loadSlots,
                         api: api
@@ -2504,12 +2511,6 @@ private struct MoneySummary: Decodable {
 }
 
 // The 50% fee in dollars, or empty when the price isn't known.
-private func halfFee(_ cents: Int?) -> String {
-    guard let cents else { return "" }
-    let dollars = Double(cents) / 200
-    return String(format: "%.2f", dollars)
-}
-
 private func money(_ cents: Int) -> String {
     (Double(cents) / 100).formatted(.currency(code: "USD"))
 }
@@ -2668,7 +2669,6 @@ private struct MoneyTab: View {
 private struct ScheduleSection: View {
     let bookings: [BookingItem]
     @Binding var selectedUID: String
-    @Binding var fee: String
     let onAction: (String, [String: Any]) -> Void
     let loadSlots: (BookingItem, Date) async -> [Date]?
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
@@ -2677,7 +2677,6 @@ private struct ScheduleSection: View {
     @State private var showWeek = false
     @State private var moving: BookingItem?
     @State private var cancelling: BookingItem?
-    @State private var marking: BookingItem?
     @State private var showTimeOff = false
     @State private var timeOff: [TimeOff] = []
     @State private var textProblem = ""
@@ -2720,7 +2719,6 @@ private struct ScheduleSection: View {
         HStack {
             Button {
                 selectedUID = item.uid
-                fee = halfFee(item.priceCents)
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.clientName ?? item.title).fontWeight(.semibold).foregroundStyle(.brandText)
@@ -2749,8 +2747,6 @@ private struct ScheduleSection: View {
                 Button("Reschedule") { moving = item }
                 if item.absent == true && item.email != nil {
                     Button("Undo no-show") { onAction(path(item, "absent"), ["email": item.email ?? "", "absent": false]) }
-                } else if item.startTime < Date() && item.email != nil {
-                    Button("Mark as no-show") { marking = item }
                 }
                 Button("Cancel booking", role: .destructive) { cancelling = item }
             } label: {
@@ -2796,12 +2792,6 @@ private struct ScheduleSection: View {
             Button("Keep it", role: .cancel) {}
         } message: { item in
             Text("\(item.clientName ?? item.title). If a late fee applies, charge it first.")
-        }
-        .alert("Mark as no-show?", isPresented: Binding(get: { marking != nil }, set: { if !$0 { marking = nil } }), presenting: marking) { item in
-            Button("Mark no-show") { onAction(path(item, "absent"), ["email": item.email ?? ""]) }
-            Button("Not yet", role: .cancel) {}
-        } message: { _ in
-            Text("This does not charge the card.")
         }
         .sheet(item: $moving) { item in
             SlotPickerSheet(item: item, loadSlots: loadSlots) { slot in
