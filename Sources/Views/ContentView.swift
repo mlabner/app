@@ -337,6 +337,7 @@ struct ContentView: View {
     @State private var matchBanner = "Tap Refresh Bookings to load today's schedule."
     @State private var isLoadingBookings = false
     @State private var isChargingNoShow = false
+    @State private var bookingNote = "" // shown as an alert on Bookings
 
     // Receipts state
     @State private var receiptVendor = ""
@@ -418,6 +419,11 @@ struct ContentView: View {
                 api: { path, method, body in await callWorker(path: path, method: method, body: body) },
                 openSettings: { showSettings = true }
             )
+            .alert("Bookings", isPresented: Binding(get: { !bookingNote.isEmpty }, set: { if !$0 { bookingNote = "" } })) {
+                Button("OK") {}
+            } message: {
+                Text(bookingNote)
+            }
             .toolbar(tabBar, for: .tabBar)
             .tabItem { Label("Bookings", systemImage: "calendar") }
             .tag(AppTab.bookings)
@@ -593,8 +599,13 @@ struct ContentView: View {
 
     private func runBookingAction(_ path: String, _ body: [String: Any]) async {
         let result = await callWorker(path: path, method: "POST", body: body)
-        await loadBookings()
-        statusMessage = (200...299).contains(result.status) ? "Done" : "Didn't work (HTTP \(result.status)) \(result.body)"
+        // Quiet, so the booking you picked stays picked.
+        await loadBookings(quiet: true)
+        let worked = (200...299).contains(result.status)
+        statusMessage = worked ? "Done" : "Didn't work (HTTP \(result.status)) \(result.body)"
+        if !worked {
+            bookingNote = result.status == 0 ? "No answer. Tap Refresh and check the booking before you try again." : problemText(result.body)
+        }
     }
 
     private func openSlots(for item: BookingItem, on day: Date) async -> [Date]? {
@@ -616,7 +627,7 @@ struct ContentView: View {
     private func chargeNoShow() async {
         dismissKeyboard()
         guard !selectedBookingUID.isEmpty else {
-            statusMessage = "Select or enter a booking UID first"
+            statusMessage = "Tap a booking first"
             return
         }
         let typedFee = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -632,7 +643,12 @@ struct ContentView: View {
         isChargingNoShow = true
         defer { isChargingNoShow = false }
 
-        await callWorker(path: "/admin/no-show", method: "POST", body: payload)
+        let result = await callWorker(path: "/admin/no-show", method: "POST", body: payload)
+        switch result.status {
+        case 200...299: bookingNote = "The no-show fee was charged."
+        case 0: bookingNote = "No answer. Check your payments in Money before you try again."
+        default: bookingNote = problemText(result.body)
+        }
     }
 
     private func saveReceiptLogs() {
@@ -955,6 +971,10 @@ private struct BookingsResponse: Decodable {
     let bookings: [BookingItem]
 }
 
+private func bookingTime(_ item: BookingItem) -> String {
+    item.startTime.formatted(.dateTime.weekday().month().day().hour().minute())
+}
+
 private struct BookingsTab: View {
     @Binding var bookings: [BookingItem]
     @Binding var selectedBookingUID: String
@@ -972,13 +992,19 @@ private struct BookingsTab: View {
 
     @State private var confirmCharge = false
 
+    // Found by the booking's own ID, because two clients can have the same name.
+    private var selected: BookingItem? {
+        bookings.first { $0.uid == selectedBookingUID }
+    }
+
     private var feeProblem: Bool {
         let typed = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines)
         return !typed.isEmpty && (dollars(typed) ?? 0) <= 0
     }
 
     private var chargeSummary: String {
-        let who = bookings.first { $0.uid == selectedBookingUID }?.clientName ?? "booking \(selectedBookingUID)"
+        guard let selected else { return "Charge the fee?" }
+        let who = "\(selected.clientName ?? selected.title) (\(bookingTime(selected)))"
         let fee = noShowFeeDollars.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "the saved 50% fee" : "$\(cleanAmount(noShowFeeDollars))"
         return "Charge \(fee) to \(who)?"
     }
@@ -1010,9 +1036,28 @@ private struct BookingsTab: View {
                             .font(.subheadline)
                             .foregroundStyle(.brandMuted)
 
-                        TextField("Selected Booking UID", text: $selectedBookingUID)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(.body, design: .monospaced))
+                        HStack {
+                            if let selected {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(selected.clientName ?? selected.title).fontWeight(.semibold)
+                                    Text("\(bookingTime(selected)), \(selected.title)")
+                                        .font(.caption).foregroundStyle(.brandMuted)
+                                }
+                                Spacer()
+                                Button("Clear selection", systemImage: "xmark.circle.fill") {
+                                    selectedBookingUID = ""
+                                    noShowFeeDollars = ""
+                                }
+                                .labelStyle(.iconOnly)
+                                .foregroundStyle(.brandMuted)
+                            } else {
+                                Text("No booking selected").foregroundStyle(.brandMuted)
+                                Spacer()
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color.brandBg, in: RoundedRectangle(cornerRadius: 8))
 
                         TextField("50% Fee Override (USD, optional)", text: $noShowFeeDollars)
                             .textFieldStyle(.roundedBorder)
@@ -1034,7 +1079,7 @@ private struct BookingsTab: View {
                         }
                         .brandProminentButton()
                         .tint(.brandPink)
-                        .disabled(selectedBookingUID.isEmpty || isChargingNoShow || feeProblem)
+                        .disabled(selected == nil || isChargingNoShow || feeProblem)
                         .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
                             Button("Charge card", role: .destructive, action: onChargeNoShow)
                             Button("Cancel", role: .cancel) {}
@@ -2687,7 +2732,10 @@ private struct ScheduleSection: View {
                         Text("Not confirmed, waiting for a card").font(.caption).foregroundStyle(.brandPink)
                     }
                 }
+                .padding([.leading, .vertical])
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // Without this, only the letters themselves can be tapped.
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -2699,16 +2747,22 @@ private struct ScheduleSection: View {
                     Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
                 }
                 Button("Reschedule") { moving = item }
-                if item.startTime < Date() && item.email != nil {
+                if item.absent == true && item.email != nil {
+                    Button("Undo no-show") { onAction(path(item, "absent"), ["email": item.email ?? "", "absent": false]) }
+                } else if item.startTime < Date() && item.email != nil {
                     Button("Mark as no-show") { marking = item }
                 }
                 Button("Cancel booking", role: .destructive) { cancelling = item }
             } label: {
                 Image(systemName: "ellipsis.circle").font(.title3)
+                    .padding()
+                    .contentShape(Rectangle())
             }
         }
-        .padding()
         .background(selectedUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
+        .overlay {
+            if selectedUID == item.uid { RoundedRectangle(cornerRadius: 22).stroke(Color.brandPink, lineWidth: 1) }
+        }
     }
 
     var body: some View {
