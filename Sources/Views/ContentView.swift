@@ -1594,6 +1594,7 @@ private struct PunchState: Decodable {
     let rewards: [Reward]
     let link: String?
     let wallet: String // none, ok or waiting
+    let inWallet: String? // where the client keeps their card, in words
     let problem: String?
 }
 
@@ -1650,6 +1651,8 @@ private struct PunchSection: View {
         Section {
             if let state, state.on {
                 PunchDots(count: state.count, visits: state.visits)
+                    .reloadOnReturn { await load() }
+                if let place = state.inWallet { LabeledContent("On their phone", value: place) }
                 if state.full {
                     Button("Give reward: \(state.reward)") { confirmReward = true }
                         .confirmationDialog(
@@ -1683,7 +1686,7 @@ private struct PunchSection: View {
 
     private func footer(_ state: PunchState) -> String {
         var lines: [String] = []
-        if state.wallet == "ok" { lines.append("Their Wallet card is up to date.") }
+        if state.wallet == "ok" && state.inWallet != "Not added yet" { lines.append("Their Wallet card is up to date.") }
         if state.wallet == "waiting" { lines.append("Saved. Their Wallet card isn't updated yet. \(state.problem ?? "It will try again by itself.")") }
         if !state.rewards.isEmpty { lines.append("Rewards given: \(state.rewards.count).") }
         return lines.joined(separator: " ")
