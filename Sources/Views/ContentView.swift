@@ -1582,6 +1582,217 @@ private struct ClientsTab: View {
     }
 }
 
+// MARK: - Punch cards
+
+private struct PunchState: Decodable {
+    struct Reward: Decodable { let at: String; let reward: String }
+    let on: Bool
+    let visits: Int
+    let reward: String
+    let count: Int
+    let full: Bool
+    let rewards: [Reward]
+    let link: String?
+    let wallet: String // none, ok or waiting
+    let problem: String?
+}
+
+private struct ServerProblem: Decodable { let error: String }
+
+private func problemText(_ body: String) -> String {
+    (try? JSONDecoder().decode(ServerProblem.self, from: Data(body.utf8)))?.error ?? "That didn't work. Details are in Settings."
+}
+
+// Opens Messages with the text written, ready to send.
+@MainActor private func openMessages(phone: String, message: String) async -> Bool {
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-._~")
+    let number = phone.filter { $0.isNumber || $0 == "+" }
+    guard !number.isEmpty,
+          let body = message.addingPercentEncoding(withAllowedCharacters: allowed),
+          let url = URL(string: "sms:\(number)&body=\(body)") else { return false }
+    return await UIApplication.shared.open(url)
+}
+
+private struct PunchDots: View {
+    let count: Int
+    let visits: Int
+
+    var body: some View {
+        Group {
+            if visits > 8 {
+                Text("\(count) of \(visits)")
+            } else {
+                HStack(spacing: 6) {
+                    ForEach(0..<visits, id: \.self) { index in
+                        Image(systemName: index < count ? "circle.fill" : "circle")
+                    }
+                }
+            }
+        }
+        .foregroundStyle(.brandPink)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(count) of \(visits) punches")
+    }
+}
+
+// The punch card part of a client file. Changes save right away, without the Save button.
+private struct PunchSection: View {
+    let client: Client
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var state: PunchState?
+    @State private var busy = false
+    @State private var problem = ""
+    @State private var confirmReward = false
+
+    var body: some View {
+        Section {
+            if let state, state.on {
+                PunchDots(count: state.count, visits: state.visits)
+                if state.full {
+                    Button("Give reward: \(state.reward)") { confirmReward = true }
+                        .confirmationDialog(
+                            "Give \(client.name) \(state.reward)? This starts a new card and can't be undone.",
+                            isPresented: $confirmReward, titleVisibility: .visible
+                        ) {
+                            Button("Give reward") { Task { await send("reward") } }
+                            Button("Cancel", role: .cancel) {}
+                        }
+                } else {
+                    Button("Add punch") { Task { await send("add") } }
+                }
+                if state.count > 0 {
+                    Button("Undo last punch") { Task { await send("undo") } }
+                }
+                Button("Text their card") { Task { await textCard() } }
+                if !problem.isEmpty { Text(problem).foregroundStyle(.brandPink) }
+            } else if state == nil {
+                // A visible row, because an empty section never starts loading.
+                Text(problem.isEmpty ? "Loading punches..." : problem)
+                    .foregroundStyle(.brandMuted)
+                    .task { await load() }
+            }
+        } header: {
+            if state?.on == true { Text("Punch card") }
+        } footer: {
+            if let state, state.on { Text(footer(state)) }
+        }
+        .disabled(busy)
+    }
+
+    private func footer(_ state: PunchState) -> String {
+        var lines: [String] = []
+        if state.wallet == "ok" { lines.append("Their Wallet card is up to date.") }
+        if state.wallet == "waiting" { lines.append("Saved. Their Wallet card isn't updated yet. \(state.problem ?? "It will try again by itself.")") }
+        if !state.rewards.isEmpty { lines.append("Rewards given: \(state.rewards.count).") }
+        return lines.joined(separator: " ")
+    }
+
+    private func load() async {
+        let result = await api("/admin/clients/\(client.id)/punches", "GET", nil)
+        if let fresh = try? JSONDecoder().decode(PunchState.self, from: Data(result.body.utf8)) {
+            state = fresh
+        } else if state == nil && !Task.isCancelled {
+            problem = "Punches aren't loading. Details are in Settings."
+        }
+    }
+
+    @discardableResult private func send(_ action: String) async -> Bool {
+        busy = true
+        defer { busy = false }
+        problem = ""
+        let result = await api("/admin/clients/\(client.id)/punches", "POST", ["action": action])
+        guard result.status == 200,
+              let fresh = try? JSONDecoder().decode(PunchState.self, from: Data(result.body.utf8)) else {
+            problem = result.status == 0 ? "No answer. Check the punches before you try again." : problemText(result.body)
+            await load()
+            return false
+        }
+        state = fresh
+        return true
+    }
+
+    private func textCard() async {
+        guard !client.phone.isEmpty else {
+            problem = "Add their phone number first."
+            return
+        }
+        if state?.link == nil {
+            guard await send("card") else { return }
+        }
+        guard let state, let link = state.link else { return }
+        let name = client.name.split(separator: " ").first.map(String.init) ?? "there"
+        let message = "Hi \(name)! Here's your Beauty Rewards punch card: \(link) You get a punch each visit, and \(state.visits) punches gets you \(state.reward)."
+        if !(await openMessages(phone: client.phone, message: message)) { problem = "Couldn't open Messages." }
+    }
+}
+
+private struct PunchSettings: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    private struct Reply: Decodable {
+        let on: Bool
+        let visits: Int
+        let reward: String
+        let connected: Bool
+    }
+
+    @State private var on = false
+    @State private var visits = 5
+    @State private var reward = ""
+    @State private var connected = true
+    @State private var loaded = false
+    @State private var note = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Punch cards", isOn: $on)
+                Stepper("\(visits) visits", value: $visits, in: 2...20)
+                TextField("Reward, like $20 off", text: $reward)
+                Button("Save") { Task { await save() } }
+                    .disabled(!loaded || reward.trimmingCharacters(in: .whitespaces).isEmpty)
+                if !note.isEmpty { Text(note).foregroundStyle(.brandMuted) }
+            } footer: {
+                Text("When this is on, punches show in client files and on Today, and your website mentions the reward.")
+            }
+            if loaded && !connected {
+                Section("Wallet cards") {
+                    Text("Not connected yet. Punches still count here. Wallet cards start once your EpassCard key is in Cloudflare.")
+                        .foregroundStyle(.brandMuted)
+                }
+            }
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .navigationTitle("Punch cards")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+    }
+
+    private func show(_ body: String) -> Bool {
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: Data(body.utf8)) else { return false }
+        on = reply.on
+        visits = reply.visits
+        reward = reply.reward
+        connected = reply.connected
+        loaded = true
+        return true
+    }
+
+    private func load() async {
+        guard !loaded else { return }
+        let result = await api("/admin/loyalty", "GET", nil)
+        if !show(result.body) && !Task.isCancelled { note = "Not loading. Details are in Settings." }
+    }
+
+    private func save() async {
+        dismissKeyboard()
+        let result = await api("/admin/loyalty", "PUT", ["on": on, "visits": visits, "reward": reward])
+        note = result.status == 200 && show(result.body) ? "Saved" : problemText(result.body)
+    }
+}
+
 private struct ClientSaveReply: Decodable {
     let client: Client?
 }
@@ -1678,6 +1889,7 @@ private struct ClientSheet: View {
                 } footer: {
                     if isNew { Text("Save this client first, then open them again to sign.") }
                 }
+                if !isNew { PunchSection(client: client, api: api) }
                 Section("Lash map and peel notes") {
                     TextField("Curl, length, strength...", text: $client.serviceNotes, axis: .vertical)
                 }
@@ -1761,6 +1973,14 @@ private struct DayStatus: Decodable {
     let consentSigned: Bool
     let needsForms: [String]?
     let priceCents: Int?
+    let punches: Punches?
+
+    struct Punches: Decodable {
+        let count: Int
+        let visits: Int
+        let full: Bool
+        let done: Bool // this appointment already has its punch
+    }
 }
 
 private struct DayReply: Decodable {
@@ -1777,6 +1997,9 @@ private struct TodayTab: View {
     @State private var earned: Int?
     @State private var notes: Client?
     @State private var signing: ConsentRequest?
+    @State private var punching = false
+    @State private var punchProblem = ""
+    @State private var rewarding: BookingItem?
 
     private var today: [BookingItem] {
         bookings.filter { Calendar.current.isDateInToday($0.startTime) && $0.pending != true }
@@ -1837,6 +2060,7 @@ private struct TodayTab: View {
                             if let id = status.clientId, let forms = status.needsForms, !forms.isEmpty {
                                 Button("Sign consent form") { signing = ConsentRequest(id: id, forms: forms) }
                             }
+                            punchRow(next, status)
                             if let notes, notes.id == status.clientId {
                                 line("Allergies", notes.allergies)
                                 line("Medications", notes.medications)
@@ -1854,7 +2078,10 @@ private struct TodayTab: View {
                     ForEach(today) { item in
                         VStack(alignment: .leading, spacing: 4) {
                             LabeledContent(item.clientName ?? item.title, value: item.startTime.formatted(date: .omitted, time: .shortened))
-                            if let status = statuses[item.uid] { flags(status).font(.caption) }
+                            if let status = statuses[item.uid] {
+                                flags(status).font(.caption)
+                                if item.uid != next?.uid { punchRow(item, status) }
+                            }
                         }
                     }
                 }
@@ -1872,6 +2099,21 @@ private struct TodayTab: View {
             }
             .task(id: today.map(\.uid)) { await load() }
             .reloadOnReturn { await load() }
+            .alert(
+                "Give the reward?",
+                isPresented: Binding(get: { rewarding != nil }, set: { if !$0 { rewarding = nil } }),
+                presenting: rewarding
+            ) { item in
+                Button("Give reward") { Task { await punch(item, "reward") } }
+                Button("Cancel", role: .cancel) {}
+            } message: { item in
+                Text("\(item.clientName ?? "This client") starts a new card. This can't be undone.")
+            }
+            .alert("Punch not saved", isPresented: Binding(get: { !punchProblem.isEmpty }, set: { if !$0 { punchProblem = "" } })) {
+                Button("OK") {}
+            } message: {
+                Text(punchProblem)
+            }
             .fullScreenCover(item: $signing) { request in
                 ConsentSigningView(request: request, api: api) { _, _ in Task { await load() } }
             }
@@ -1889,6 +2131,37 @@ private struct TodayTab: View {
             }
             .foregroundStyle(.brandPink)
         }
+    }
+
+    // One punch for each appointment. A full card gives its reward first.
+    @ViewBuilder private func punchRow(_ item: BookingItem, _ status: DayStatus) -> some View {
+        if let punches = status.punches, item.absent != true {
+            HStack {
+                PunchDots(count: punches.count, visits: punches.visits)
+                Spacer()
+                if punches.full && !punches.done {
+                    Button("Give reward") { rewarding = item }
+                } else if !punches.done {
+                    Button("Add punch") { Task { await punch(item, "add") } }
+                } else {
+                    Text("Punched").font(.caption).foregroundStyle(.brandMuted)
+                }
+            }
+            .buttonStyle(.bordered)
+            .lineLimit(1)
+            .disabled(punching)
+        }
+    }
+
+    private func punch(_ item: BookingItem, _ action: String) async {
+        guard !punching, let id = statuses[item.uid]?.clientId else { return }
+        punching = true
+        defer { punching = false }
+        let result = await api("/admin/clients/\(id)/punches", "POST", ["action": action, "uid": item.uid])
+        if result.status != 200 {
+            punchProblem = result.status == 0 ? "No answer. Pull down to refresh and check before you try again." : problemText(result.body)
+        }
+        await load()
     }
 
     private func line(_ label: String, _ value: String) -> some View {
@@ -2366,19 +2639,12 @@ private struct ScheduleSection: View {
     // Opens Messages with the text filled in, from your own number. You press send.
     private func textAddress(_ item: BookingItem) async {
         struct Reply: Decodable { let phone: String; let message: String }
-        struct Problem: Decodable { let error: String }
         let result = await api(path(item, "text"), "GET", nil)
-        let data = Data(result.body.utf8)
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        guard result.status == 200,
-              let reply = try? JSONDecoder().decode(Reply.self, from: data),
-              let body = reply.message.addingPercentEncoding(withAllowedCharacters: allowed),
-              let url = URL(string: "sms:\(reply.phone.filter { $0.isNumber || $0 == "+" })&body=\(body)") else {
-            textProblem = (try? JSONDecoder().decode(Problem.self, from: data))?.error ?? "Couldn't get the details. Check Settings."
+        guard result.status == 200, let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else {
+            textProblem = problemText(result.body)
             return
         }
-        await UIApplication.shared.open(url)
+        if !(await openMessages(phone: reply.phone, message: reply.message)) { textProblem = "Couldn't open Messages." }
     }
 
     private func loadTimeOff() async {
@@ -3184,6 +3450,14 @@ private struct OpsTab: View {
                         AddressSettings(api: api)
                     } label: {
                         Label("Address and texts", systemImage: "mappin.and.ellipse")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .brandGlassRow()
+                    }
+                    NavigationLink {
+                        PunchSettings(api: api)
+                    } label: {
+                        Label("Punch cards", systemImage: "circle.grid.3x3")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .brandGlassRow()
