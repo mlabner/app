@@ -2202,6 +2202,7 @@ private struct SiteConfig: Decodable {
     let services: [Service]
     let prices: [String: Double]
     let hidden: [String]
+    var closed: Bool? // every service is off
     var added: [Added]
     var hours: String
     var announcement: String
@@ -2232,6 +2233,15 @@ private struct WebsiteEditor: View {
                 Section("Hours shown on the site") {
                     TextField("Leave empty to keep current", text: Binding(get: { site?.hours ?? "" }, set: { site?.hours = $0 }))
                 }
+                Section {
+                    Toggle("All services", isOn: Binding(get: { site?.closed != true }, set: { site?.closed = !$0 }))
+                } header: {
+                    Text("Online booking")
+                } footer: {
+                    Text(current.closed == true
+                        ? "Off hides every service on your website after you publish. Your switches below are saved for when you turn it back on."
+                        : "Turn this off to hide every service at once.")
+                }
                 Section("Prices (switch off to hide)") {
                     ForEach(current.services, id: \.name) { service in
                         HStack(spacing: 20) {
@@ -2239,6 +2249,7 @@ private struct WebsiteEditor: View {
                                 get: { !hidden.contains(service.name) },
                                 set: { if $0 { hidden.remove(service.name) } else { hidden.insert(service.name) } }
                             ))
+                            .disabled(current.closed == true)
                             if service.price != nil {
                                 TextField("$", text: Binding(get: { prices[service.name] ?? "" }, set: { prices[service.name] = $0 }))
                                     .keyboardType(.decimalPad)
@@ -2324,6 +2335,7 @@ private struct WebsiteEditor: View {
         let body: [String: Any] = [
             "prices": changed,
             "hidden": Array(hidden),
+            "closed": site.closed == true,
             "added": site.added.map { ["category": $0.category, "label": $0.label, "price": $0.price, "calLink": $0.calLink] },
             "hours": site.hours,
             "announcement": site.announcement,
