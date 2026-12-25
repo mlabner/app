@@ -4,7 +4,6 @@ import PhotosUI
 import Vision
 import UniformTypeIdentifiers
 import UIKit
-import LocalAuthentication
 import Network
 
 private extension Color {
@@ -135,7 +134,7 @@ private struct ColumnLists<Left: View, Right: View>: View {
 }
 
 // Reloads after the app was in the background, so changes from the other device show up.
-// The Face ID prompt doesn't count as leaving.
+// Brief interruptions, like a Face ID prompt, don't count as leaving.
 private struct ReloadOnReturn: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     @State private var wasAway = false
@@ -321,7 +320,6 @@ private struct ReceiptPage: Decodable {
 }
 
 struct ContentView: View {
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("workerBaseURL") private var workerBaseURL = "https://estheticsbymiquel.cb4vzq9scc.workers.dev"
     @State private var tokenInput = ""
@@ -485,18 +483,8 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings, onDismiss: { tokenInput = "" }) { settingsScreen }
         .tint(.brandPink)
         .preferredColorScheme(.dark)
-        .task {
-            AppLock.lock()
-            AppLock.unlock()
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background { AppLock.lock() }
-            if phase == .active && AppLock.promptOnReturn {
-                AppLock.unlock()
-                Task { await loadBookings(quiet: true) }
-            }
-        }
         .reloadOnReturn {
+            await loadBookings(quiet: true)
             await syncReceipts()
             await restoreReceipts()
         }
@@ -954,54 +942,6 @@ private extension View {
             tabBarMinimizeBehavior(.onScrollDown)
         } else {
             self
-        }
-    }
-}
-
-// A separate window on top, so it also covers open sheets and keeps unsaved typing.
-@MainActor
-private enum AppLock {
-    static var window: UIWindow?
-    static var promptOnReturn = false
-
-    // Face ID on the iPhone, Touch ID on the iPad Air.
-    static let method: String = {
-        let context = LAContext()
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        return context.biometryType == .touchID ? "Touch ID" : "Face ID"
-    }()
-
-    static func lock() {
-        promptOnReturn = true
-        guard window == nil,
-              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
-        let cover = UIWindow(windowScene: scene)
-        cover.windowLevel = .alert + 1
-        cover.rootViewController = UIHostingController(rootView: LockScreen())
-        cover.makeKeyAndVisible()
-        window = cover
-    }
-
-    static func unlock() {
-        promptOnReturn = false
-        LAContext().evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "Open Esthetics Admin") { @Sendable ok, _ in
-            guard ok else { return }
-            Task { @MainActor in
-                window?.isHidden = true
-                window = nil
-            }
-        }
-    }
-}
-
-private struct LockScreen: View {
-    var body: some View {
-        ZStack {
-            Color.brandBg.ignoresSafeArea()
-            Button("Unlock with \(AppLock.method)") { AppLock.unlock() }
-                .font(.headline)
-                .foregroundStyle(.brandPink)
-                .brandGlassButton()
         }
     }
 }
