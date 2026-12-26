@@ -3820,7 +3820,7 @@ private struct GlobeView: View {
                         }
                 )
                 .simultaneousGesture(SpatialTapGesture().onEnded { tap in
-                    selected = nearest(to: tap.location, in: box.size)
+                    if let code = nearest(to: tap.location, in: box.size) { selected = code }
                 })
         }
         .aspectRatio(1, contentMode: .fit)
@@ -3834,7 +3834,7 @@ private struct GlobeView: View {
             }
         }
         .accessibilityElement()
-        .accessibilityLabel("Globe showing where requests came in. The list below has the same places.")
+        .accessibilityLabel("Globe showing where requests came in. The wheel below has the same places.")
     }
 
     private func turn(_ from: (lat: Double, lon: Double), _ moved: CGSize, _ radius: Double) {
@@ -3904,8 +3904,11 @@ private struct TrafficView: View {
             } right: {
                 if let traffic {
                     card("Where they came in") {
-                        GlobeView(places: traffic.places, selected: $selected)
-                        ForEach(traffic.places) { place in row(place, most: traffic.places.map(\.requests).max() ?? 1) }
+                        // As tall as 80% of the width, so the globe is 80% of full size.
+                        Color.clear
+                            .aspectRatio(1.25, contentMode: .fit)
+                            .overlay { GlobeView(places: traffic.places, selected: $selected) }
+                        wheel(traffic.places)
                         Text("This is the Cloudflare building each request went through, usually the one closest to the person. Your site's own check runs from anywhere in the world.")
                             .font(.caption).foregroundStyle(.brandMuted)
                     }
@@ -3980,34 +3983,39 @@ private struct TrafficView: View {
         .frame(height: 180)
     }
 
-    private func row(_ place: Traffic.Place, most: Int) -> some View {
-        Button { selected = place.code } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(place.name).foregroundStyle(.brandText)
-                    if place.checks > 0 {
-                        Text("\(place.checks.formatted()) site check\(place.checks == 1 ? "" : "s")").font(.caption).foregroundStyle(.brandMuted)
+    // About four places high. The globe turns to whichever one it stops on.
+    private func wheel(_ places: [Traffic.Place]) -> some View {
+        VStack(spacing: 4) {
+            Picker("Place", selection: $selected) {
+                ForEach(places) { place in
+                    HStack {
+                        Text(place.name).lineLimit(1)
+                        Spacer()
+                        Text(place.requests > 0 ? place.requests.formatted() : checksText(place.checks))
+                            .foregroundStyle(place.requests > 0 ? .brandPink : .brandMuted)
+                            .monospacedDigit()
                     }
-                }
-                Spacer()
-                Text(place.requests.formatted()).foregroundStyle(.brandText).monospacedDigit()
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(alignment: .leading) {
-                GeometryReader { box in
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(Color.brandPink.opacity(0.22))
-                        .frame(width: box.size.width * Double(place.requests) / Double(max(most, 1)))
+                    .font(.body)
+                    .foregroundStyle(.brandText)
+                    .padding(.horizontal, 12)
+                    .tag(Optional(place.code))
                 }
             }
-            .background(selected == place.code ? Color.brandSurfaceElevated : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-            .overlay {
-                if selected == place.code { RoundedRectangle(cornerRadius: 10).stroke(Color.brandPink, lineWidth: 1) }
+            .pickerStyle(.wheel)
+            .labelsHidden()
+            .frame(height: 140)
+            .clipped()
+
+            if let place = places.first(where: { $0.code == selected }) {
+                Text("\(place.requests.formatted()) request\(place.requests == 1 ? "" : "s"), \(checksText(place.checks))")
+                    .font(.subheadline).foregroundStyle(.brandMuted)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func checksText(_ count: Int) -> String {
+        "\(count.formatted()) site check\(count == 1 ? "" : "s")"
     }
 
     private var setup: some View {
@@ -4038,6 +4046,8 @@ private struct TrafficView: View {
         loading = false
         let body = Data(reply.body.utf8)
         if reply.status == 200, let latest = try? JSONDecoder().decode(Traffic.self, from: body) {
+            // The wheel always rests on a place, so start on the busiest one.
+            if !latest.places.contains(where: { $0.code == selected }) { selected = latest.places.first?.code }
             traffic = latest
             needsKey = false
             problem = ""
