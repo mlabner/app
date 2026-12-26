@@ -5,6 +5,7 @@ import Vision
 import UniformTypeIdentifiers
 import UIKit
 import Network
+import Charts
 
 private extension Color {
     static let brandBg = Color(red: 13 / 255, green: 13 / 255, blue: 15 / 255)             // #0D0D0F
@@ -3629,6 +3630,425 @@ private struct ReceiptEditSheet: View {
     }
 }
 
+// MARK: - Website traffic
+
+private struct Traffic: Decodable {
+    struct Hour: Decodable { let at: String; let count: Int }
+    struct Place: Decodable, Identifiable, Sendable {
+        let code: String
+        let name: String
+        let lat: Double?
+        let lon: Double?
+        let requests: Int
+        let checks: Int
+        var id: String { code }
+    }
+    let requests: Int
+    let checks: Int
+    let errors: Int
+    let speedMs: Int
+    let hours: [Hour]
+    let places: [Place]
+}
+
+// The land as dots, from Natural Earth's public domain map. Each row is 2 degrees of latitude,
+// written as hex, where a 1 is land. Rows get shorter toward the poles so the dots stay even.
+private enum Land {
+    struct Dot: Sendable { let sinLat, cosLat, sinLon, cosLon: Double }
+
+    static let dots: [Dot] = {
+        var found: [Dot] = []
+        for (row, hex) in rows.split(separator: " ").enumerated() {
+            let lat = Double(-56 + 2 * row) * .pi / 180
+            let count = Int((180 * cos(lat)).rounded())
+            let digits = hex.compactMap(\.hexDigitValue)
+            for i in 0..<count where i / 4 < digits.count && digits[i / 4] >> (3 - i % 4) & 1 == 1 {
+                let lon = (-180 + (Double(i) + 0.5) * 360 / Double(count)) * .pi / 180
+                found.append(Dot(sinLat: sin(lat), cosLat: cos(lat), sinLon: sin(lon), cosLon: cos(lon)))
+            }
+        }
+        return found
+    }()
+
+    private static let rows = """
+    00000000000000000000000000 000000018000000000000000000 00000000c0000000000000000000 00000000300000000000000000000 000000001c00000000000000000000 \
+    000000000e00000000000000000000c0 000000000380000000000000000000040 0000000001e00000000000000000004010 00000000007800000000000000000000008 \
+    00000000003f000000000000000000038008 00000000001fc00000000000000000003c010 000000000007f00000003000000000303f8000 \
+    000000000003fc0000000f8000000003e7f8000 000000000001ff00000007e000000000ffff000 000000000000ffc0000003fc000000003fffe000 \
+    0000000000007fe0000000ff000000000ffffc000 0000000000003ff80000007fc300000003fffe000 0000000000001fff0000003ff0c00000007fff8080 \
+    0000000000000fffc000001ff8600000000fffc0000 0000000000000fffe000001ffe3800000000ffe0000 0000000000001ffff000000fffcc000000003f300000 \
+    0000000000003ffff8000007ffe10000000001c80000 0000000000003ffffc000001fff00000000000640000 0000000000003ffffe000001fff000000000140040000 \
+    0000000000003fffff000001fff000000001c00740000 0000000000007fffff000000fff8000000020003ea000 0000000000007ffffe000000fffc00000006100fc2000 \
+    0000000000003ffff0000001fffe0000000c720b00000 0000000000003fff80000001fffe0000000c780000000 0000000000001fff80000001ffff8000001c380000000 \
+    0000000000001fff00000003ffffc000002c180000000 0000000000001ff800000fcfffffc0004010110000000 0000000000003ff000001fffffffc0008020070000000 \
+    0000000000031bc000007fffffff80020008000000000 00000000000200000000fffffff8000600b800000000 00000000001e00000001fffffffe000c01f830000000 \
+    0000000000f000000001ffffff9f00380fe080000000 0000000007f090000003ffffff7f00f83f010000000 001000001e2080000007fffffdff01f8fc800000000 \
+    004000003c0a0000000ffffffbfe0ffbff00000000 0000000178000000001fffffdff07fffff0000000 00000002f8080000003fffff7f1ffffffe0000000 \
+    00000007f8100000003ffffffbfffffff8000000 00000007fe200000003fffffffffffffe000000 0000001fffc0000000ffe61fffffffff0000000 \
+    0000007fffc0000000fe007ffffffff0600000 000000ffffc00000007800ffffffffccc0000 000001ffff8000000e097fcffffffcc20000 000007ffff8000003885ff7fffffec00000 \
+    000007ffff800000f3b919ffffffe10000 00000fffff000000ebe19fffffff98000 00001fffff400003ffae7ffffffc0000 00003ffffcc0001ffffffffffff000 \
+    00007ffff900003ffffffffffe000 0000fffdfc000b7ffffffffff000 0001fffbf00028fffffffff8100 0407ffc7800042ffffffff8300 020ffe1e000213fffffff840 \
+    1f7ff8300003cffffffff40 1ffff081000efffffffff0 0ffff48e1037fffffffe dfffe738c1f7ffffff8 9ff5d8f00f9fffffe 1c9ee3e0301fffe8 00bb1f0008ff20 \
+    00807c0007000 0041f004700 00bf000000 01bc4100 03e0000 00000
+    """
+}
+
+// Where a spot on the earth lands on screen. depth is above 0 on the side facing you.
+private struct GlobeProjection {
+    let center: CGPoint
+    let radius: Double
+    private let sinLat, cosLat, sinLon, cosLon: Double
+
+    init(lat: Double, lon: Double, size: CGSize) {
+        center = CGPoint(x: size.width / 2, y: size.height / 2)
+        radius = min(size.width, size.height) / 2 - 8
+        sinLat = sin(lat * .pi / 180)
+        cosLat = cos(lat * .pi / 180)
+        sinLon = sin(lon * .pi / 180)
+        cosLon = cos(lon * .pi / 180)
+    }
+
+    func point(_ dot: Land.Dot) -> (at: CGPoint, depth: Double) {
+        let across = dot.sinLon * cosLon - dot.cosLon * sinLon
+        let toward = dot.cosLon * cosLon + dot.sinLon * sinLon
+        let x = dot.cosLat * across
+        let y = cosLat * dot.sinLat - sinLat * dot.cosLat * toward
+        let depth = sinLat * dot.sinLat + cosLat * dot.cosLat * toward
+        return (CGPoint(x: center.x + radius * x, y: center.y - radius * y), depth)
+    }
+
+    func point(lat: Double, lon: Double) -> (at: CGPoint, depth: Double) {
+        let a = lat * .pi / 180, o = lon * .pi / 180
+        return point(Land.Dot(sinLat: sin(a), cosLat: cos(a), sinLon: sin(o), cosLon: cos(o)))
+    }
+}
+
+private struct GlobeCanvas: View, Animatable {
+    var lat: Double
+    var lon: Double
+    let places: [Traffic.Place]
+    let selected: String?
+
+    // Lets SwiftUI turn the globe smoothly instead of jumping.
+    nonisolated var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(lat, lon) }
+        set {
+            lat = newValue.first
+            lon = newValue.second
+        }
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            let globe = GlobeProjection(lat: lat, lon: lon, size: size)
+            let edge = CGRect(
+                x: globe.center.x - globe.radius, y: globe.center.y - globe.radius,
+                width: globe.radius * 2, height: globe.radius * 2
+            )
+            context.fill(Path(ellipseIn: edge), with: .color(.brandBg))
+            context.stroke(Path(ellipseIn: edge), with: .color(.brandBorder), lineWidth: 1)
+
+            // Three shades, brighter toward the middle, so it looks round.
+            var shades = [Path(), Path(), Path()]
+            let dot = max(1.4, globe.radius / 105)
+            for spot in Land.dots {
+                let (at, depth) = globe.point(spot)
+                guard depth > 0 else { continue }
+                shades[min(2, Int(depth * 3))].addEllipse(in: CGRect(x: at.x - dot / 2, y: at.y - dot / 2, width: dot, height: dot))
+            }
+            for (path, strength) in zip(shades, [0.28, 0.5, 0.72]) {
+                context.fill(path, with: .color(.brandPink.opacity(strength)))
+            }
+
+            for place in places where place.code != selected { draw(place, on: globe, in: context) }
+            if let place = places.first(where: { $0.code == selected }) { draw(place, on: globe, in: context) }
+        }
+    }
+
+    private func draw(_ place: Traffic.Place, on globe: GlobeProjection, in context: GraphicsContext) {
+        guard let placeLat = place.lat, let placeLon = place.lon else { return }
+        let (at, depth) = globe.point(lat: placeLat, lon: placeLon)
+        guard depth > 0 else { return }
+        func circle(_ r: Double) -> Path { Path(ellipseIn: CGRect(x: at.x - r, y: at.y - r, width: r * 2, height: r * 2)) }
+        let isSelected = place.code == selected
+        if isSelected { context.fill(circle(11), with: .color(.brandPink.opacity(0.35))) }
+        context.fill(circle(isSelected ? 5.5 : 4), with: .color(isSelected ? .brandPink : .brandText))
+        guard isSelected else { return }
+
+        let label = context.resolve(Text(place.name).font(.caption.weight(.semibold)).foregroundStyle(Color.brandText))
+        let text = label.measure(in: CGSize(width: 240, height: 40))
+        // Above the dot, or below it near the top, and never off the sides.
+        let half = text.width / 2 + 10
+        let x = min(max(at.x, half), max(half, globe.center.x * 2 - half))
+        let y = at.y - 32 < text.height ? at.y + 30 : at.y - 30
+        let box = CGRect(x: x - half, y: y - text.height / 2 - 6, width: half * 2, height: text.height + 12)
+        context.fill(Path(roundedRect: box, cornerRadius: 8), with: .color(.brandSurfaceElevated))
+        context.stroke(Path(roundedRect: box, cornerRadius: 8), with: .color(.brandBorder), lineWidth: 1)
+        context.draw(label, at: CGPoint(x: x, y: y))
+    }
+}
+
+// Drag to turn it, or tap a dot. Picking a place in the list turns it there.
+private struct GlobeView: View {
+    let places: [Traffic.Place]
+    @Binding var selected: String?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lat = 35.0
+    @State private var lon = -105.0
+    @State private var start: (lat: Double, lon: Double)?
+
+    var body: some View {
+        GeometryReader { box in
+            let radius = max(1, min(box.size.width, box.size.height) / 2 - 8)
+            GlobeCanvas(lat: lat, lon: lon, places: places, selected: selected)
+                .contentShape(Circle())
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { drag in
+                            let from = start ?? (lat, lon)
+                            start = from
+                            turn(from, drag.translation, radius)
+                        }
+                        .onEnded { drag in
+                            let from = start ?? (lat, lon)
+                            start = nil
+                            // Keeps gliding a little after you let go.
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.7)) {
+                                turn(from, drag.predictedEndTranslation, radius)
+                            }
+                        }
+                )
+                .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                    selected = nearest(to: tap.location, in: box.size)
+                })
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .onChange(of: selected) { _, code in
+            guard let place = places.first(where: { $0.code == code }), let toLat = place.lat, let toLon = place.lon else { return }
+            // The short way around.
+            let around = (toLon - lon).remainder(dividingBy: 360)
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.9)) {
+                lat = min(max(toLat - 8, -70), 70)
+                lon += around
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Globe showing where requests came in. The list below has the same places.")
+    }
+
+    private func turn(_ from: (lat: Double, lon: Double), _ moved: CGSize, _ radius: Double) {
+        let degrees = 180 / .pi / radius
+        lat = min(max(from.lat + moved.height * degrees, -80), 80)
+        lon = from.lon - moved.width * degrees
+    }
+
+    private func nearest(to tap: CGPoint, in size: CGSize) -> String? {
+        let globe = GlobeProjection(lat: lat, lon: lon, size: size)
+        let near = places.compactMap { place -> (code: String, away: Double)? in
+            guard let placeLat = place.lat, let placeLon = place.lon else { return nil }
+            let (at, depth) = globe.point(lat: placeLat, lon: placeLon)
+            let away = hypot(at.x - tap.x, at.y - tap.y)
+            return depth > 0 && away < 30 ? (place.code, away) : nil
+        }
+        return near.min { $0.away < $1.away }?.code
+    }
+}
+
+private struct TrafficView: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var days = 1
+    @State private var traffic: Traffic?
+    @State private var problem = ""
+    @State private var needsKey = false
+    @State private var loading = false
+    @State private var selected: String?
+
+    private struct Bar: Identifiable {
+        let at: Date
+        let count: Int
+        var id: Date { at }
+    }
+
+    // One bar an hour for a day, one bar a day for longer.
+    private var bars: [Bar] {
+        let parser = ISO8601DateFormatter()
+        var totals: [Date: Int] = [:]
+        for hour in traffic?.hours ?? [] {
+            guard let at = parser.date(from: hour.at) else { continue }
+            totals[days == 1 ? at : Calendar.current.startOfDay(for: at), default: 0] += hour.count
+        }
+        return totals.map { Bar(at: $0.key, count: $0.value) }.sorted { $0.at < $1.at }
+    }
+
+    var body: some View {
+        ScrollView {
+            Columns {
+                VStack(alignment: .leading, spacing: 16) {
+                    Picker("Time", selection: $days) {
+                        Text("24 hours").tag(1)
+                        Text("7 days").tag(7)
+                        Text("30 days").tag(30)
+                    }
+                    .pickerStyle(.segmented)
+                    if needsKey { setup }
+                    if !problem.isEmpty { Text(problem).font(.subheadline).foregroundStyle(.brandPink) }
+                    if let traffic {
+                        numbers(traffic)
+                        card("Requests over time") { chart }
+                    } else if loading {
+                        ProgressView().tint(.brandPink).frame(maxWidth: .infinity).padding(40)
+                    }
+                }
+            } right: {
+                if let traffic {
+                    card("Where they came in") {
+                        GlobeView(places: traffic.places, selected: $selected)
+                        ForEach(traffic.places) { place in row(place, most: traffic.places.map(\.requests).max() ?? 1) }
+                        Text("This is the Cloudflare building each request went through, usually the one closest to the person. Your site's own check runs from anywhere in the world.")
+                            .font(.caption).foregroundStyle(.brandMuted)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(Color.brandBg.ignoresSafeArea())
+        .navigationTitle("Website traffic")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await load() }
+        .task(id: days) { await load() }
+    }
+
+    private func card(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.headline).foregroundStyle(.brandText)
+            content()
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.brandBorder, lineWidth: 1))
+    }
+
+    private func number(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value).font(.title2.bold()).foregroundStyle(.brandPink).lineLimit(1).minimumScaleFactor(0.6)
+            Text(label).font(.caption).foregroundStyle(.brandMuted)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private func numbers(_ traffic: Traffic) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                number("Requests", traffic.requests.formatted())
+                number("Errors", traffic.errors.formatted())
+            }
+            HStack(spacing: 10) {
+                number("Usual speed", "\(traffic.speedMs.formatted()) ms")
+                number("Site's own checks", traffic.checks.formatted())
+            }
+            Text("Requests include visitors, your app and Stripe. One visit can be several requests.")
+                .font(.caption).foregroundStyle(.brandMuted)
+        }
+    }
+
+    private var chart: some View {
+        Chart(bars) { bar in
+            BarMark(
+                x: .value("Time", bar.at, unit: days == 1 ? .hour : .day),
+                y: .value("Requests", bar.count)
+            )
+            .foregroundStyle(Color.brandPink)
+            .cornerRadius(3)
+        }
+        .chartXAxis {
+            AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                AxisGridLine().foregroundStyle(Color.brandBorder)
+                AxisValueLabel(format: days == 1 ? .dateTime.hour() : .dateTime.month().day()).foregroundStyle(Color.brandMuted)
+            }
+        }
+        .chartYAxis {
+            AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                AxisGridLine().foregroundStyle(Color.brandBorder)
+                AxisValueLabel().foregroundStyle(Color.brandMuted)
+            }
+        }
+        .frame(height: 180)
+    }
+
+    private func row(_ place: Traffic.Place, most: Int) -> some View {
+        Button { selected = place.code } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(place.name).foregroundStyle(.brandText)
+                    if place.checks > 0 {
+                        Text("\(place.checks.formatted()) site check\(place.checks == 1 ? "" : "s")").font(.caption).foregroundStyle(.brandMuted)
+                    }
+                }
+                Spacer()
+                Text(place.requests.formatted()).foregroundStyle(.brandText).monospacedDigit()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(alignment: .leading) {
+                GeometryReader { box in
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color.brandPink.opacity(0.22))
+                        .frame(width: box.size.width * Double(place.requests) / Double(max(most, 1)))
+                }
+            }
+            .background(selected == place.code ? Color.brandSurfaceElevated : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                if selected == place.code { RoundedRectangle(cornerRadius: 10).stroke(Color.brandPink, lineWidth: 1) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var setup: some View {
+        card("Connect it once") {
+            Text("""
+            Cloudflare needs a key that can only read these numbers.
+
+            1. On dash.cloudflare.com, open your profile, then API Tokens.
+            2. Create Token, then Create Custom Token.
+            3. Under Permissions pick Account, Account Analytics, Read.
+            4. Create it and copy the key.
+            5. Open your website's Worker, then Settings. Under Variables and Secrets, add a Secret named CF_ANALYTICS_TOKEN and paste the key.
+            6. Come back here and pull down to refresh.
+            """)
+            .font(.subheadline).foregroundStyle(.brandMuted)
+            Button("Copy the name CF_ANALYTICS_TOKEN") { UIPasteboard.general.string = "CF_ANALYTICS_TOKEN" }
+                .buttonStyle(.bordered).tint(.brandPink)
+        }
+    }
+
+    private func load() async {
+        struct Refused: Decodable { let needsKey: Bool? }
+        let asked = days
+        loading = true
+        let reply = await api("/admin/traffic?days=\(asked)", "GET", nil)
+        // You may have picked another range while this loaded.
+        guard asked == days, !Task.isCancelled else { return }
+        loading = false
+        let body = Data(reply.body.utf8)
+        if reply.status == 200, let latest = try? JSONDecoder().decode(Traffic.self, from: body) {
+            traffic = latest
+            needsKey = false
+            problem = ""
+            return
+        }
+        needsKey = (try? JSONDecoder().decode(Refused.self, from: body))?.needsKey == true
+        traffic = nil // never show one range's numbers under another
+        problem = needsKey ? "" : reply.status == 0 ? "No answer. Check your connection and pull down to try again." : problemText(reply.body)
+    }
+}
+
 private struct OpsTab: View {
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     @Binding var workerBaseURL: String
@@ -3715,6 +4135,14 @@ private struct OpsTab: View {
                         PunchSettings(api: api)
                     } label: {
                         Label("Punch cards", systemImage: "circle.grid.3x3")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .brandGlassRow()
+                    }
+                    NavigationLink {
+                        TrafficView(api: api)
+                    } label: {
+                        Label("Website traffic", systemImage: "chart.bar.xaxis")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .brandGlassRow()
