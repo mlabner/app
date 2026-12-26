@@ -347,6 +347,7 @@ struct ContentView: View {
     @State private var isLoadingBookings = false
     @State private var isChargingNoShow = false
     @State private var bookingNote = "" // shown as an alert on Bookings
+    @State private var bookingsStale = false // the last refresh didn't work
 
     // Receipts state
     @State private var receiptVendor = ""
@@ -419,6 +420,7 @@ struct ContentView: View {
                 selectedBookingUID: $selectedBookingUID,
                 matchBanner: matchBanner,
                 isLoadingBookings: isLoadingBookings,
+                stale: bookingsStale,
                 isChargingNoShow: isChargingNoShow,
                 statusMessage: statusMessage,
                 onRefresh: { Task { await loadBookings() } },
@@ -564,11 +566,13 @@ struct ContentView: View {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(code) else {
                 matchBanner = "Bookings aren't loading. Details are in Settings."
+                bookingsStale = true
                 statusMessage = String(data: data, encoding: .utf8) ?? "HTTP \(code)"
                 return
             }
 
             let decoded = try JSONDecoder().decode(BookingsResponse.self, from: data)
+            bookingsStale = false
             lateCancels = decoded.lateCancels
             let all = decoded.bookings + (decoded.lateCancels ?? [])
             if quiet && all.contains(where: { $0.uid == selectedBookingUID }) {
@@ -577,6 +581,8 @@ struct ContentView: View {
             }
             applyNoShowWindowSelection(decoded.bookings)
         } catch {
+            if (error as? URLError)?.code == .cancelled || error is CancellationError { return }
+            bookingsStale = true
             matchBanner = "Bookings aren't loading. Details are in Settings."
             statusMessage = "Error: \(error.localizedDescription)"
         }
@@ -603,6 +609,8 @@ struct ContentView: View {
     }
 
     private func runBookingAction(_ path: String, _ body: [String: Any]) async {
+        // Lets the question close first, or a quick error message wouldn't show.
+        try? await Task.sleep(for: .seconds(0.4))
         let result = await callWorker(path: path, method: "POST", body: body)
         // Quiet, so the booking you picked stays picked.
         await loadBookings(quiet: true)
@@ -634,6 +642,8 @@ struct ContentView: View {
         guard !isChargingNoShow, cents > 0 else { return }
         isChargingNoShow = true
         defer { isChargingNoShow = false }
+        // Lets the question close first, or a quick error message wouldn't show.
+        try? await Task.sleep(for: .seconds(0.4))
 
         // Canceled, or hasn't started yet: that's a late cancellation, not a no-show.
         let canceled = item.canceledAt != nil
@@ -656,10 +666,15 @@ struct ContentView: View {
         case 200...299:
             bookingNote = marked ? "\(prefix), and the 50% fee was charged." : "The 50% fee was charged."
             await loadBookings() // clears the selection
-        case 0:
-            bookingNote = (marked ? "\(prefix), but the charge got no answer. " : "No answer. ") + "Check your payments in Money before you try again."
+        case 0, 500...599:
+            bookingNote = (marked ? "\(prefix), but the charge got no clear answer. " : "No clear answer. ") + "Check your payments in Money before you try again."
             await loadBookings(quiet: true)
         default:
+            if (try? JSONDecoder().decode(ServerProblem.self, from: Data(result.body.utf8)))?.alreadyCharged == true {
+                bookingNote = problemText(result.body)
+                await loadBookings(quiet: true)
+                return
+            }
             bookingNote = (marked ? "\(prefix), but the fee wasn't charged. " : "") + problemText(result.body)
             await loadBookings(quiet: true)
         }
@@ -996,6 +1011,7 @@ private struct BookingsTab: View {
     @Binding var selectedBookingUID: String
     let matchBanner: String
     let isLoadingBookings: Bool
+    let stale: Bool
     let isChargingNoShow: Bool
     let statusMessage: String
     let onRefresh: () -> Void
@@ -1103,6 +1119,9 @@ private struct BookingsTab: View {
                                         .foregroundStyle(.brandPink)
                                 }
                             }
+                        }
+                        if stale && !bookings.isEmpty {
+                            Text("Couldn't refresh, so this may be out of date.").font(.subheadline).foregroundStyle(.brandPink)
                         }
                         Text(banner)
                             .font(.subheadline)
@@ -1443,7 +1462,9 @@ private struct ConsentSigningView: View {
         struct Saved: Decodable { let consents: [ConsentSummary] }
         guard reply.status == 201,
               let result = try? JSONDecoder().decode(Saved.self, from: Data(reply.body.utf8)) else {
-            problem = "Not saved. Nothing was lost, so check your connection and tap the button again."
+            problem = reply.status == 0 || reply.status >= 500 || reply.status == 201
+                ? "There was no clear answer, so it may have saved. Close this and look in their file before signing again."
+                : "Not saved. \(problemText(reply.body))"
             return
         }
         onSigned(photos, result.consents)
@@ -1526,6 +1547,7 @@ private struct ClientsTab: View {
     @State private var opening = ""
     @State private var unsaved = false
     @State private var finishFirst = false
+    @State private var openProblem = false
 
     var body: some View {
         if isPad {
@@ -1574,6 +1596,11 @@ private struct ClientsTab: View {
             .task { await load() }
             .reloadOnReturn { await load() }
             .navigationTitle("Clients")
+            .alert("Couldn't open this client", isPresented: $openProblem) {
+                Button("OK") {}
+            } message: {
+                Text("Check your connection and try again. If it keeps happening, the reason is in Settings.")
+            }
         }
     }
 
@@ -1613,8 +1640,12 @@ private struct ClientsTab: View {
         opening = id
         let result = await api("/admin/clients/\(id)", "GET", nil)
         // If you tapped someone else or started typing while this loaded, leave the screen alone.
-        guard result.status == 200, opening == id, !unsaved,
-              let client = try? JSONDecoder().decode(Client.self, from: Data(result.body.utf8)) else { return }
+        guard opening == id, !unsaved else { return }
+        guard result.status == 200,
+              let client = try? JSONDecoder().decode(Client.self, from: Data(result.body.utf8)) else {
+            openProblem = true
+            return
+        }
         show(client)
     }
 
@@ -1635,12 +1666,12 @@ private struct ClientsTab: View {
         return latest
     }
 
-    private func remove(_ client: Client) async {
-        if await api("/admin/clients/\(client.id)", "DELETE", nil).status == 200 {
-            clients.removeAll { $0.id == client.id }
-            unsaved = false
-            editing = nil
-        }
+    private func remove(_ client: Client) async -> Bool {
+        guard await api("/admin/clients/\(client.id)", "DELETE", nil).status == 200 else { return false }
+        clients.removeAll { $0.id == client.id }
+        unsaved = false
+        editing = nil
+        return true
     }
 }
 
@@ -1660,7 +1691,10 @@ private struct PunchState: Decodable {
     let problem: String?
 }
 
-private struct ServerProblem: Decodable { let error: String }
+private struct ServerProblem: Decodable {
+    let error: String
+    let alreadyCharged: Bool?
+}
 
 private func problemText(_ body: String) -> String {
     (try? JSONDecoder().decode(ServerProblem.self, from: Data(body.utf8)))?.error ?? "That didn't work. Details are in Settings."
@@ -1926,7 +1960,7 @@ private struct ClientSheet: View {
     let isNew: Bool
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     let save: (Client, Client?) async -> Client?
-    let delete: (Client) async -> Void
+    let delete: (Client) async -> Bool
     let close: () -> Void
     @Binding var unsaved: Bool
 
@@ -1937,6 +1971,7 @@ private struct ClientSheet: View {
     @State private var visitText = ""
     @State private var failed = false
     @State private var confirmDelete = false
+    @State private var deleteFailed = false
     @State private var confirmClose = false
     @State private var saving = false
 
@@ -2036,7 +2071,7 @@ private struct ClientSheet: View {
                 }
                 Button("Delete client", role: .destructive) { confirmDelete = true }
                     .confirmationDialog("Delete this client for good?", isPresented: $confirmDelete, titleVisibility: .visible) {
-                        Button("Delete", role: .destructive) { Task { await delete(client) } }
+                        Button("Delete", role: .destructive) { Task { deleteFailed = !(await delete(client)) } }
                     }
             }
             .disabled(saving)
@@ -2086,6 +2121,11 @@ private struct ClientSheet: View {
             } message: {
                 Text("Your changes are still here. Check Settings for the reason.")
             }
+            .alert("Not deleted", isPresented: $deleteFailed) {
+                Button("OK") {}
+            } message: {
+                Text("There was a problem deleting this client. Check your connection, then close this and look in the list before you try again.")
+            }
         }
     }
 }
@@ -2120,6 +2160,7 @@ private struct TodayTab: View {
     @State private var statuses: [String: DayStatus] = [:]
     @State private var earned: Int?
     @State private var notes: Client?
+    @State private var notesFailed = false
     @State private var signing: ConsentRequest?
     @State private var punching = false
     @State private var punchProblem = ""
@@ -2193,6 +2234,9 @@ private struct TodayTab: View {
                                 line("Medications", notes.medications)
                                 line("Service notes", notes.serviceNotes)
                                 line("Last visit", notes.visits.first ?? "")
+                            } else if status.clientId != nil {
+                                Text(notesFailed ? "Allergies and notes aren't loading. Pull down to refresh, or open their client file." : "Loading allergies and notes...")
+                                    .foregroundStyle(notesFailed ? .brandPink : .brandMuted)
                             }
                         }
                     } else {
@@ -2308,7 +2352,12 @@ private struct TodayTab: View {
         }
         if let next, let id = statuses[next.uid]?.clientId {
             let reply = await api("/admin/clients/\(id)", "GET", nil)
-            if let client = try? JSONDecoder().decode(Client.self, from: Data(reply.body.utf8)) { notes = client }
+            if let client = try? JSONDecoder().decode(Client.self, from: Data(reply.body.utf8)) {
+                notes = client
+                notesFailed = false
+            } else if !Task.isCancelled {
+                notesFailed = true
+            }
         }
         let start = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
         let result = await api("/admin/money?since=\(start)", "GET", nil)
@@ -2616,8 +2665,9 @@ private struct MoneyTab: View {
                 Section {
                     OpenAppButton("Open dashboard", icon: "chart.bar", appName: "Stripe Dashboard", appID: "com.stripe.dashboard")
                 }
-                if summary == nil && !message.isEmpty {
-                    Text("Money isn't loading. Details are in Settings.").foregroundStyle(.brandMuted)
+                if !message.isEmpty {
+                    Text(summary == nil ? "Money isn't loading. Details are in Settings." : "Couldn't refresh, so this may be out of date.")
+                        .foregroundStyle(.brandPink)
                 }
                 if let s = summary {
                     let other = s.income.reduce(0) { $0 + $1.cents }
@@ -2716,8 +2766,8 @@ private struct MoneyTab: View {
 
     // What went wrong, in words. No answer means it may or may not have gone through.
     private func explain(_ reply: (status: Int, body: String), _ failed: String) -> String {
-        reply.status == 0
-            ? "There was no answer, so it may or may not have gone through. Pull down to refresh and check before you try again."
+        reply.status == 0 || reply.status >= 500
+            ? "There was no clear answer, so it may or may not have gone through. Pull down to refresh and check before you try again."
             : "\(failed) \(problemText(reply.body))"
     }
 
