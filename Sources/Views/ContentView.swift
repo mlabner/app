@@ -2653,6 +2653,11 @@ private struct MoneyTab: View {
             .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Money")
+            .toolbar {
+                Button("Stripe website", systemImage: "globe") {
+                    if let url = URL(string: "https://dashboard.stripe.com/") { UIApplication.shared.open(url) }
+                }
+            }
             .refreshable { await load() }
             .task { await load() }
             .reloadOnReturn { await load() }
