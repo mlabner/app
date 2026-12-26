@@ -2576,6 +2576,7 @@ private struct MoneyTab: View {
     @State private var note = ""
     @State private var refunding: MoneySummary.Payment?
     @State private var refundAmount = ""
+    @State private var result = "" // shown as an alert after a refund or a problem
 
     private var expenseCents: Int {
         receipts
@@ -2668,6 +2669,11 @@ private struct MoneyTab: View {
             } message: { p in
                 Text("\(p.label). Refunds can't be undone.")
             }
+            .alert("Money", isPresented: Binding(get: { !result.isEmpty }, set: { if !$0 { result = "" } })) {
+                Button("OK") {}
+            } message: {
+                Text(result)
+            }
         }
     }
 
@@ -2683,35 +2689,56 @@ private struct MoneyTab: View {
         }
     }
 
+    // What went wrong, in words. No answer means it may or may not have gone through.
+    private func explain(_ reply: (status: Int, body: String), _ failed: String) -> String {
+        reply.status == 0
+            ? "There was no answer, so it may or may not have gone through. Pull down to refresh and check before you try again."
+            : "\(failed) \(problemText(reply.body))"
+    }
+
     private func addIncome() async {
         guard let paid = dollars(amount), paid > 0 else { return }
         busy = true
         defer { busy = false }
-        let result = await api("/admin/income", "POST", ["amountCents": Int((paid * 100).rounded()), "method": method, "note": note])
-        guard result.status == 201 else { message = "Not saved (HTTP \(result.status)) \(result.body)"; return }
+        let reply = await api("/admin/income", "POST", ["amountCents": Int((paid * 100).rounded()), "method": method, "note": note])
+        guard reply.status == 201 else { result = explain(reply, "The payment wasn't saved."); return }
         amount = ""
         note = ""
-        // The saved list can lag by about a minute, so show the new entry right away.
         struct Saved: Decodable { let entry: MoneySummary.Income }
-        if let saved = try? JSONDecoder().decode(Saved.self, from: Data(result.body.utf8)) {
+        if let saved = try? JSONDecoder().decode(Saved.self, from: Data(reply.body.utf8)) {
             summary?.income.insert(saved.entry, at: 0)
         }
     }
 
     private func removeIncome(_ id: String) async {
-        let result = await api("/admin/income/\(id)", "DELETE", nil)
-        if result.status == 200 { summary?.income.removeAll { $0.id == id } }
+        let reply = await api("/admin/income/\(id)", "DELETE", nil)
+        if reply.status == 200 {
+            summary?.income.removeAll { $0.id == id }
+        } else {
+            result = explain(reply, "The payment wasn't deleted.")
+        }
     }
 
     private func refund(_ p: MoneySummary.Payment) async {
-        guard let back = dollars(refundAmount), back > 0 else { message = "Enter a refund amount"; return }
-        busy = true
+        // The alert closes first, or the next one wouldn't show.
         defer { busy = false }
-        let result = await api("/admin/refunds", "POST", ["chargeId": p.id, "amountCents": Int((back * 100).rounded()), "refundedCents": p.refundedCents])
-        if result.status == 200 {
+        busy = true
+        try? await Task.sleep(for: .seconds(0.4))
+        guard let back = dollars(refundAmount), back > 0 else {
+            result = "Type the refund as a number, like 40. Nothing was refunded."
+            return
+        }
+        let cents = Int((back * 100).rounded())
+        guard cents <= p.cents - p.refundedCents else {
+            result = "The most you can refund is \(money(p.cents - p.refundedCents)). Nothing was refunded."
+            return
+        }
+        let reply = await api("/admin/refunds", "POST", ["chargeId": p.id, "amountCents": cents, "refundedCents": p.refundedCents])
+        if reply.status == 200 {
             await load()
+            result = "Refunded \(money(cents)) to \(p.label)."
         } else {
-            message = "Refund failed (HTTP \(result.status)) \(result.body)"
+            result = explain(reply, "Nothing was refunded.")
         }
     }
 }
