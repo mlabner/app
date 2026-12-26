@@ -3848,8 +3848,8 @@ private struct GlobeView: View {
         let near = places.compactMap { place -> (code: String, away: Double)? in
             guard let placeLat = place.lat, let placeLon = place.lon else { return nil }
             let (at, depth) = globe.point(lat: placeLat, lon: placeLon)
-            let away = hypot(at.x - tap.x, at.y - tap.y)
-            return depth > 0 && away < 30 ? (place.code, away) : nil
+            let away = Double(hypot(at.x - tap.x, at.y - tap.y))
+            return depth > 0 && away < 30 ? (code: place.code, away: away) : nil
         }
         return near.min { $0.away < $1.away }?.code
     }
