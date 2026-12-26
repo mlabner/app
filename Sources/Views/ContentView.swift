@@ -411,7 +411,7 @@ struct ContentView: View {
                 isChargingNoShow: isChargingNoShow,
                 statusMessage: statusMessage,
                 onRefresh: { Task { await loadBookings() } },
-                onChargeNoShow: { Task { await chargeNoShow() } },
+                onChargeNoShow: { item, cents in Task { await chargeNoShow(item, cents) } },
                 onAction: { path, body in Task { await runBookingAction(path, body) } },
                 loadSlots: { item, day in await openSlots(for: item, on: day) },
                 api: { path, method, body in await callWorker(path: path, method: method, body: body) },
@@ -616,9 +616,9 @@ struct ContentView: View {
         return slots.compactMap { parser.date(from: $0) ?? plain.date(from: $0) }
     }
 
-    // Marks the no-show, then charges the 50% fee saved with the booking.
-    private func chargeNoShow() async {
-        guard !isChargingNoShow, let item = bookings.first(where: { $0.uid == selectedBookingUID }) else { return }
+    // Marks the no-show, then charges the exact fee that was shown when you confirmed.
+    private func chargeNoShow(_ item: BookingItem, _ cents: Int) async {
+        guard !isChargingNoShow, cents > 0 else { return }
         isChargingNoShow = true
         defer { isChargingNoShow = false }
 
@@ -634,7 +634,7 @@ struct ContentView: View {
             marked = true
         }
 
-        let result = await callWorker(path: "/admin/no-show", method: "POST", body: ["bookingUid": item.uid])
+        let result = await callWorker(path: "/admin/no-show", method: "POST", body: ["bookingUid": item.uid, "amountCents": cents])
         let prefix = marked ? "Marked as a no-show" : ""
         switch result.status {
         case 200...299:
@@ -981,7 +981,7 @@ private struct BookingsTab: View {
     let isChargingNoShow: Bool
     let statusMessage: String
     let onRefresh: () -> Void
-    let onChargeNoShow: () -> Void
+    let onChargeNoShow: (BookingItem, Int) -> Void
     let onAction: (String, [String: Any]) -> Void
     let loadSlots: (BookingItem, Date) async -> [Date]?
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
@@ -989,7 +989,11 @@ private struct BookingsTab: View {
 
     @State private var confirmCharge = false
     @State private var checkingFee = false
-    @State private var feeCents: Int?
+    @State private var asking: BookingItem? // the booking the questions below are about
+    @State private var feeCents = 0
+    @State private var askPrice = false
+    @State private var quoted = ""
+    @State private var feeProblem = ""
 
     // Found by the booking's own ID, because two clients can have the same name.
     private var selected: BookingItem? {
@@ -1004,15 +1008,15 @@ private struct BookingsTab: View {
     }
 
     private var chargeSummary: String {
-        guard let selected else { return "Charge the fee?" }
-        let who = "\(selected.clientName ?? selected.title) (\(bookingTime(selected)))"
-        let fee = feeCents.map { money($0) } ?? "the 50% fee"
-        return selected.startTime < Date()
-            ? "Mark \(who) as a no-show and charge \(fee)?"
-            : "Charge \(fee) to \(who)? It hasn't started yet, so it won't be marked as a no-show."
+        guard let asking else { return "Charge the fee?" }
+        let who = "\(asking.clientName ?? asking.title) (\(bookingTime(asking)))"
+        return asking.startTime < Date()
+            ? "Mark \(who) as a no-show and charge \(money(feeCents))?"
+            : "Charge \(money(feeCents)) to \(who)? It hasn't started yet, so it won't be marked as a no-show."
     }
 
-    // Looks up the amount first, so you see exactly what will be charged.
+    // Looks up the price first, so you see exactly what will be charged.
+    // A service without a set price, like a mini fill, asks what you quoted.
     private func askToCharge() async {
         guard let item = selected else { return }
         checkingFee = true
@@ -1020,10 +1024,37 @@ private struct BookingsTab: View {
         let reply = await api("/admin/day", "POST", ["bookings": [
             ["uid": item.uid, "name": item.clientName ?? "", "email": item.email ?? "", "title": item.title]
         ]])
-        let price = (try? JSONDecoder().decode(DayReply.self, from: Data(reply.body.utf8)))?.results.first?.priceCents
-        feeCents = price.map { Int((Double($0) / 2).rounded()) }
         // Another booking may have been tapped while that loaded.
-        if selected?.uid == item.uid { confirmCharge = true }
+        guard selected?.uid == item.uid else { return }
+        guard reply.status == 200,
+              let status = (try? JSONDecoder().decode(DayReply.self, from: Data(reply.body.utf8)))?.results.first else {
+            feeProblem = "Couldn't look up the price, so nothing was charged. Try again."
+            return
+        }
+        guard status.hasCard else {
+            feeProblem = "This booking has no saved card, so nothing was charged."
+            return
+        }
+        asking = item
+        if let price = status.priceCents, price > 0 {
+            feeCents = Int((Double(price) / 2).rounded())
+            confirmCharge = true
+        } else {
+            quoted = ""
+            askPrice = true
+        }
+    }
+
+    private func useQuoted() async {
+        guard let price = dollars(quoted), price >= 1, price < 10_000 else {
+            // Lets the first message close before the next one opens.
+            try? await Task.sleep(for: .seconds(0.4))
+            feeProblem = "Type the price as a number, like 60. Nothing was charged."
+            return
+        }
+        feeCents = Int((price * 50).rounded())
+        try? await Task.sleep(for: .seconds(0.4))
+        confirmCharge = true
     }
 
     var body: some View {
@@ -1089,8 +1120,17 @@ private struct BookingsTab: View {
                         .tint(.brandPink)
                         .disabled(selected == nil || isChargingNoShow || checkingFee)
                         .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
-                            Button("Charge card", role: .destructive, action: onChargeNoShow)
+                            Button("Charge card", role: .destructive) {
+                                if let asking { onChargeNoShow(asking, feeCents) }
+                            }
                             Button("Cancel", role: .cancel) {}
+                        }
+                        .alert("What price did you quote?", isPresented: $askPrice) {
+                            TextField("Full price, like 60", text: $quoted).keyboardType(.decimalPad)
+                            Button("Next") { Task { await useQuoted() } }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("\(asking?.title ?? "This service") has no set price. Type the full price, and the fee will be half of it.")
                         }
                     }
                     .padding()
@@ -1115,6 +1155,11 @@ private struct BookingsTab: View {
             .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Bookings")
+            .alert("Not charged", isPresented: Binding(get: { !feeProblem.isEmpty }, set: { if !$0 { feeProblem = "" } })) {
+                Button("OK") {}
+            } message: {
+                Text(feeProblem)
+            }
             .toolbar { Button("Settings", systemImage: "gearshape", action: openSettings) }
         }
     }
