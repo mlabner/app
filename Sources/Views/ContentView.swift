@@ -37,11 +37,15 @@ struct BookingItem: Identifiable, Decodable {
     let absent: Bool?
     let pending: Bool? // waiting for the client to save a card
     let eventTypeId: Int?
+    let canceledAt: Date? // only for late cancellations
+    let feeCharged: Bool?
+    let cancelReason: String?
 
     var id: String { uid }
 
     enum CodingKeys: String, CodingKey {
         case uid, title, clientName, startTime, priceCents, email, absent, pending, eventTypeId
+        case canceledAt, feeCharged, cancelReason
     }
 
     init(from decoder: Decoder) throws {
@@ -60,6 +64,11 @@ struct BookingItem: Identifiable, Decodable {
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let isoPlain = ISO8601DateFormatter()
         isoPlain.formatOptions = [.withInternetDateTime]
+
+        feeCharged = try c.decodeIfPresent(Bool.self, forKey: .feeCharged)
+        cancelReason = try c.decodeIfPresent(String.self, forKey: .cancelReason)
+        let canceled = try c.decodeIfPresent(String.self, forKey: .canceledAt)
+        canceledAt = canceled.flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) }
 
         if let parsed = isoFrac.date(from: rawDate) ?? isoPlain.date(from: rawDate) {
             startTime = parsed
@@ -332,6 +341,7 @@ struct ContentView: View {
 
     // Bookings state
     @State private var bookings: [BookingItem] = []
+    @State private var lateCancels: [BookingItem]? = [] // nil when they couldn't be loaded
     @State private var selectedBookingUID = ""
     @State private var matchBanner = "Tap Refresh Bookings to load today's schedule."
     @State private var isLoadingBookings = false
@@ -405,6 +415,7 @@ struct ContentView: View {
 
             BookingsTab(
                 bookings: $bookings,
+                lateCancels: lateCancels,
                 selectedBookingUID: $selectedBookingUID,
                 matchBanner: matchBanner,
                 isLoadingBookings: isLoadingBookings,
@@ -558,7 +569,9 @@ struct ContentView: View {
             }
 
             let decoded = try JSONDecoder().decode(BookingsResponse.self, from: data)
-            if quiet && decoded.bookings.contains(where: { $0.uid == selectedBookingUID }) {
+            lateCancels = decoded.lateCancels
+            let all = decoded.bookings + (decoded.lateCancels ?? [])
+            if quiet && all.contains(where: { $0.uid == selectedBookingUID }) {
                 setBookings(decoded.bookings)
                 return
             }
@@ -622,9 +635,10 @@ struct ContentView: View {
         isChargingNoShow = true
         defer { isChargingNoShow = false }
 
-        // An appointment that hasn't started is a late cancellation, not a no-show.
+        // Canceled, or hasn't started yet: that's a late cancellation, not a no-show.
+        let canceled = item.canceledAt != nil
         var marked = item.absent == true
-        if !marked, item.startTime < Date(), let email = item.email {
+        if !marked, !canceled, item.startTime < Date(), let email = item.email {
             let mark = await callWorker(path: "/admin/bookings/\(item.uid)/absent", method: "POST", body: ["email": email])
             guard (200...299).contains(mark.status) else {
                 bookingNote = "Nothing was charged, because it couldn't be marked as a no-show. "
@@ -634,7 +648,9 @@ struct ContentView: View {
             marked = true
         }
 
-        let result = await callWorker(path: "/admin/no-show", method: "POST", body: ["bookingUid": item.uid, "amountCents": cents])
+        let result = await callWorker(path: "/admin/no-show", method: "POST", body: [
+            "bookingUid": item.uid, "amountCents": cents, "lateCancel": canceled || item.startTime > Date()
+        ])
         let prefix = marked ? "Marked as a no-show" : ""
         switch result.status {
         case 200...299:
@@ -967,6 +983,7 @@ private func dismissKeyboard() {
 
 private struct BookingsResponse: Decodable {
     let bookings: [BookingItem]
+    let lateCancels: [BookingItem]?
 }
 
 private func bookingTime(_ item: BookingItem) -> String {
@@ -975,6 +992,7 @@ private func bookingTime(_ item: BookingItem) -> String {
 
 private struct BookingsTab: View {
     @Binding var bookings: [BookingItem]
+    let lateCancels: [BookingItem]?
     @Binding var selectedBookingUID: String
     let matchBanner: String
     let isLoadingBookings: Bool
@@ -997,11 +1015,14 @@ private struct BookingsTab: View {
 
     // Found by the booking's own ID, because two clients can have the same name.
     private var selected: BookingItem? {
-        bookings.first { $0.uid == selectedBookingUID }
+        (bookings + (lateCancels ?? [])).first { $0.uid == selectedBookingUID }
     }
 
     private var banner: String {
         guard let selected else { return matchBanner }
+        if selected.canceledAt != nil {
+            return selected.feeCharged == true ? "The fee was already charged for this one." : "Canceled late. You can charge the 50% fee or let it go."
+        }
         let minutes = Int(Date().timeIntervalSince(selected.startTime) / 60)
         if minutes < 0 { return "This appointment hasn't started yet." }
         return (15...30).contains(minutes) ? "\(minutes)m past start." : "Selected. Check the name before you charge."
@@ -1010,6 +1031,9 @@ private struct BookingsTab: View {
     private var chargeSummary: String {
         guard let asking else { return "Charge the fee?" }
         let who = "\(asking.clientName ?? asking.title) (\(bookingTime(asking)))"
+        if let canceled = asking.canceledAt {
+            return "Charge \(money(feeCents)) to \(who)? They canceled \(canceled.formatted(.dateTime.weekday().month().day().hour().minute()))."
+        }
         return asking.startTime < Date()
             ? "Mark \(who) as a no-show and charge \(money(feeCents))?"
             : "Charge \(money(feeCents)) to \(who)? It hasn't started yet, so it won't be marked as a no-show."
@@ -1118,7 +1142,7 @@ private struct BookingsTab: View {
                         }
                         .brandProminentButton()
                         .tint(.brandPink)
-                        .disabled(selected == nil || isChargingNoShow || checkingFee)
+                        .disabled(selected == nil || selected?.feeCharged == true || isChargingNoShow || checkingFee)
                         .confirmationDialog(chargeSummary, isPresented: $confirmCharge, titleVisibility: .visible) {
                             Button("Charge card", role: .destructive) {
                                 if let asking { onChargeNoShow(asking, feeCents) }
@@ -1142,6 +1166,7 @@ private struct BookingsTab: View {
                 } right: {
                     ScheduleSection(
                         bookings: bookings,
+                        lateCancels: lateCancels,
                         selectedUID: $selectedBookingUID,
                         onAction: onAction,
                         loadSlots: loadSlots,
@@ -2745,6 +2770,7 @@ private struct MoneyTab: View {
 
 private struct ScheduleSection: View {
     let bookings: [BookingItem]
+    let lateCancels: [BookingItem]?
     @Binding var selectedUID: String
     let onAction: (String, [String: Any]) -> Void
     let loadSlots: (BookingItem, Date) async -> [Date]?
@@ -2762,6 +2788,42 @@ private struct ScheduleSection: View {
         let cal = Calendar.current
         return bookings.filter {
             cal.isDate($0.startTime, equalTo: day, toGranularity: showWeek ? .weekOfYear : .day)
+        }
+    }
+
+    private var visibleLate: [BookingItem] {
+        (lateCancels ?? [])
+            .filter { Calendar.current.isDate($0.startTime, equalTo: day, toGranularity: showWeek ? .weekOfYear : .day) }
+            .sorted { $0.startTime < $1.startTime }
+    }
+
+    // A late cancellation can only be picked to charge the fee, so it has no menu.
+    private func lateRow(_ item: BookingItem) -> some View {
+        Button {
+            selectedUID = item.uid
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.clientName ?? item.title).fontWeight(.semibold).foregroundStyle(.brandText)
+                Text("\(bookingTime(item)), \(item.title)").font(.caption).foregroundStyle(.brandMuted)
+                if let canceled = item.canceledAt {
+                    Text("Canceled late: \(canceled.formatted(.dateTime.weekday().month().day().hour().minute()))")
+                        .font(.caption).foregroundStyle(.brandPink)
+                }
+                if let reason = item.cancelReason, !reason.isEmpty {
+                    Text("They said: \(reason)").font(.caption).foregroundStyle(.brandMuted)
+                }
+                if item.feeCharged == true {
+                    Text("Fee charged").font(.caption).foregroundStyle(.brandMuted)
+                }
+            }
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(selectedUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
+        .overlay {
+            if selectedUID == item.uid { RoundedRectangle(cornerRadius: 22).stroke(Color.brandPink, lineWidth: 1) }
         }
     }
 
@@ -2856,6 +2918,10 @@ private struct ScheduleSection: View {
                 Text("Nothing booked.").foregroundStyle(.brandMuted)
             }
             ForEach(visible) { item in row(item) }
+            ForEach(visibleLate) { item in lateRow(item) }
+            if lateCancels == nil {
+                Text("Late cancellations aren't loading.").font(.caption).foregroundStyle(.brandMuted)
+            }
         }
         .tint(.brandPink)
         .task { await loadTimeOff() }
