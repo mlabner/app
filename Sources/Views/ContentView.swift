@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 import UIKit
 import Network
 import Charts
+import PDFKit
+import MessageUI
 
 private extension Color {
     static let brandBg = Color(red: 13 / 255, green: 13 / 255, blue: 15 / 255)             // #0D0D0F
@@ -1956,6 +1958,238 @@ private struct ClientSaveReply: Decodable {
     let client: Client?
 }
 
+// MARK: - Client file as a PDF
+
+private struct ClientFile: Identifiable {
+    let id = UUID()
+    let name: String
+    let email: String
+    let data: Data
+
+    var fileName: String {
+        let safe = name.filter { $0.isLetter || $0.isNumber || $0 == " " }.trimmingCharacters(in: .whitespaces)
+        return "\(safe.isEmpty ? "Client" : safe) file.pdf"
+    }
+}
+
+// Dark text on white, so it prints and reads well anywhere.
+@MainActor private enum ClientFilePDF {
+    private static let page = CGRect(x: 0, y: 0, width: 612, height: 792) // US Letter
+    private static let margin: CGFloat = 54
+    private static var width: CGFloat { page.width - margin * 2 }
+    private static var tallest: CGFloat { page.height - margin * 2 }
+
+    static func make(client: Client, forms: [SignedConsent], punches: PunchState) -> Data {
+        UIGraphicsPDFRenderer(bounds: page).pdfData { context in
+            context.beginPage()
+            var y = margin
+
+            func room(_ height: CGFloat) {
+                if y + height > page.height - margin {
+                    context.beginPage()
+                    y = margin
+                }
+            }
+            func write(_ text: String, _ font: UIFont, color: UIColor = .black, after: CGFloat = 6) {
+                let line = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+                let fit = CGSize(width: width, height: .greatestFiniteMagnitude)
+                let height = ceil(line.boundingRect(with: fit, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height)
+                // A note longer than a whole page is written in two halves.
+                if height > tallest, text.count > 1 {
+                    let middle = text.index(text.startIndex, offsetBy: text.count / 2)
+                    let split = text[..<middle].lastIndex(of: " ") ?? middle
+                    write(String(text[..<split]), font, color: color, after: 0)
+                    write(String(text[split...]).trimmingCharacters(in: .whitespaces), font, color: color, after: after)
+                    return
+                }
+                room(height)
+                line.draw(with: CGRect(x: margin, y: y, width: width, height: height), options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+                y += height + after
+            }
+            let body = UIFont.systemFont(ofSize: 11.5)
+            let bold = UIFont.boldSystemFont(ofSize: 11.5)
+            func heading(_ text: String) {
+                room(70) // keeps a heading with what follows it
+                y += 10
+                write(text, .boldSystemFont(ofSize: 16))
+            }
+            func fact(_ label: String, _ value: String) {
+                write(label, bold, after: 1)
+                write(value.isEmpty ? "Nothing saved" : value, body, after: 9)
+            }
+
+            write("Your client file", .boldSystemFont(ofSize: 24), after: 2)
+            write("Esthetics By Miquel. Made \(Date().formatted(date: .long, time: .omitted)).", body, color: .darkGray)
+
+            heading("Contact")
+            fact("Name", client.name)
+            fact("Phone", client.phone)
+            fact("Email", client.email)
+
+            heading("Health details")
+            fact("Allergies and skin conditions", client.allergies)
+            fact("Medications and strong skincare", client.medications)
+            fact("Photos", client.photoPermission ? "Allowed" : "Not allowed")
+            fact("Service notes", client.serviceNotes)
+
+            heading("Visit notes")
+            if client.visits.isEmpty { write("Nothing saved", body) }
+            for visit in client.visits { write(visit, body, after: 9) }
+
+            heading("Punch card")
+            write("\(punches.count) of \(punches.visits) punches.", body)
+            for reward in punches.rewards { write("Reward used: \(reward.reward), \(signedDate(reward.at))", body) }
+
+            heading("Who handles your information")
+            for line in [
+                "Cal.com (cal.com): your bookings and your answers to the booking questions.",
+                "Cloudflare (cloudflare.com): storage of this client file.",
+                "Stripe (stripe.com): your name, email, the service booked and your saved card.",
+                "EpassCard (epasscard.com): your first name and visit count, only if you have a punch card."
+            ] { write(line, body) }
+
+            heading("Signed consent forms")
+            if forms.isEmpty { write("None signed", body) }
+            for form in forms {
+                write(form.forms.map(\.title).joined(separator: ", "), .boldSystemFont(ofSize: 14))
+                for part in form.forms {
+                    write("\(part.title): what can happen", bold, after: 3)
+                    for risk in part.risks { write("•  \(risk)", body, after: 3) }
+                    y += 4
+                    write("\(part.title): what to tell Miquel first", bold, after: 3)
+                    for item in part.tellMe { write("•  \(item)", body, after: 3) }
+                    y += 4
+                }
+                write("Agreement", bold, after: 3)
+                for part in form.agreement.components(separatedBy: "\n") where !part.isEmpty { write(part, body) }
+                write("Photos: \(form.photos ? "Allowed" : "Not allowed")", body)
+                write("Signed by \(form.name), \(signedDate(form.signedAt))", bold)
+                if let data = Data(base64Encoded: form.signature), let image = UIImage(data: data), image.size.width > 0 {
+                    let scale = min(220 / image.size.width, 90 / image.size.height)
+                    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+                    room(size.height)
+                    image.draw(in: CGRect(origin: CGPoint(x: margin, y: y), size: size))
+                    y += size.height + 18
+                }
+            }
+        }
+    }
+}
+
+private struct PDFPages: UIViewRepresentable {
+    let data: Data
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.document = PDFDocument(data: data)
+        return view
+    }
+
+    func updateUIView(_ view: PDFView, context: Context) {}
+}
+
+// Shows the file first. Nothing is sent until you tap Send in Mail or pick an app.
+private struct ClientFilePreview: View {
+    let file: ClientFile
+    @Environment(\.dismiss) private var dismiss
+    @State private var link: URL?
+    @State private var emailing = false
+    @State private var note = ""
+
+    private var canEmail: Bool { MFMailComposeViewController.canSendMail() && file.email.contains("@") }
+
+    var body: some View {
+        NavigationStack {
+            PDFPages(data: file.data)
+                .ignoresSafeArea(edges: .bottom)
+                .safeAreaInset(edge: .bottom) {
+                    VStack(spacing: 10) {
+                        Text(canEmail
+                            ? "This goes to \(file.email). Read it through first, including your own notes."
+                            : "Read it through first, including your own notes. Send it only to the email or phone number they booked with.")
+                            .font(.footnote).foregroundStyle(.brandMuted).multilineTextAlignment(.center)
+                        if canEmail {
+                            Button { emailing = true } label: {
+                                Text("Email to client").fontWeight(.semibold).frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6).foregroundStyle(.brandBg)
+                            }
+                            .brandProminentButton()
+                            .tint(.brandPink)
+                        }
+                        if let link { ShareLink(canEmail ? "Send another way" : "Send", item: link) }
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity)
+                    .background(Color.brandSurface)
+                }
+                .navigationTitle(file.fileName)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("Close") { dismiss() } }
+        }
+        .task {
+            // The share sheet needs a real file. It's locked with the device and removed on close.
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(file.fileName)
+            if (try? file.data.write(to: url, options: [.atomic, .completeFileProtection])) != nil { link = url }
+        }
+        .onDisappear { if let link { try? FileManager.default.removeItem(at: link) } }
+        .sheet(isPresented: $emailing) {
+            ClientFileEmail(file: file) { result in
+                emailing = false
+                switch result {
+                case .sent: note = "Mail is sending it to \(file.email)."
+                case .failed: note = "Mail couldn't send it. Check the Mail app and try again."
+                default: break
+                }
+            }
+            .ignoresSafeArea()
+        }
+        .alert("Client file", isPresented: Binding(get: { !note.isEmpty && !emailing }, set: { if !$0 { note = "" } })) {
+            Button("OK") {}
+        } message: {
+            Text(note)
+        }
+    }
+}
+
+private struct ClientFileEmail: UIViewControllerRepresentable {
+    let file: ClientFile
+    let finish: (MFMailComposeResult) -> Void
+
+    func makeUIViewController(context: Context) -> MFMailComposeViewController {
+        let mail = MFMailComposeViewController()
+        mail.mailComposeDelegate = context.coordinator
+        mail.setToRecipients([file.email])
+        mail.setSubject("Your client file from Esthetics By Miquel")
+        let first = file.name.split(separator: " ").first.map(String.init) ?? file.name
+        mail.setMessageBody("""
+        Hi \(first),
+
+        Here's the copy of your client file you asked for. It has your contact info, health details, visit notes and signed forms, so please keep it somewhere private.
+
+        If anything looks wrong, or you'd like me to delete it, just let me know.
+
+        Miquel
+        Esthetics By Miquel
+        """, isHTML: false)
+        mail.addAttachmentData(file.data, mimeType: "application/pdf", fileName: file.fileName)
+        return mail
+    }
+
+    func updateUIViewController(_ controller: MFMailComposeViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
+
+    @MainActor final class Coordinator: NSObject, @preconcurrency MFMailComposeViewControllerDelegate {
+        let finish: (MFMailComposeResult) -> Void
+        init(finish: @escaping (MFMailComposeResult) -> Void) { self.finish = finish }
+
+        func mailComposeController(_ controller: MFMailComposeViewController, didFinishWith result: MFMailComposeResult, error: (any Error)?) {
+            finish(result)
+        }
+    }
+}
+
 private struct ClientSheet: View {
     @State var client: Client
     let isNew: Bool
@@ -1975,6 +2209,9 @@ private struct ClientSheet: View {
     @State private var deleteFailed = false
     @State private var confirmClose = false
     @State private var saving = false
+    @State private var makingFile = false
+    @State private var clientFile: ClientFile?
+    @State private var fileProblem = ""
 
     private var hasChanges: Bool {
         !newVisit.isEmpty || (saved != nil && saved != client)
@@ -1993,6 +2230,32 @@ private struct ClientSheet: View {
         Task {
             if await save(updated, saved) != nil { saved = updated } else { failed = true }
         }
+    }
+
+    // Gets every signed form and the punch card first. If one doesn't load there's no file,
+    // because the client has a right to all of it.
+    private func makeFile() async {
+        makingFile = true
+        defer { makingFile = false }
+        let person = client
+        var forms: [SignedConsent] = []
+        for summary in person.consents ?? [] {
+            let reply = await api("/admin/clients/\(person.id)/consents/\(summary.id)", "GET", nil)
+            guard reply.status == 200, let form = try? JSONDecoder().decode(SignedConsent.self, from: Data(reply.body.utf8)) else {
+                fileProblem = "A signed form didn't load, so the file would be missing something. Check your connection and try again."
+                return
+            }
+            forms.append(form)
+        }
+        let reply = await api("/admin/clients/\(person.id)/punches", "GET", nil)
+        guard reply.status == 200, let punches = try? JSONDecoder().decode(PunchState.self, from: Data(reply.body.utf8)) else {
+            fileProblem = "The punch card didn't load, so the file would be missing something. Check your connection and try again."
+            return
+        }
+        clientFile = ClientFile(
+            name: person.name, email: person.email,
+            data: ClientFilePDF.make(client: person, forms: forms, punches: punches)
+        )
     }
 
     private func saveAll() async {
@@ -2070,6 +2333,18 @@ private struct ClientSheet: View {
                             }
                     }
                 }
+                if !isNew {
+                    Section {
+                        Button(makingFile ? "Making the file..." : "Send file to client", systemImage: "square.and.arrow.up") {
+                            Task { await makeFile() }
+                        }
+                        .disabled(makingFile || hasChanges)
+                    } footer: {
+                        Text(hasChanges
+                            ? "Save your changes first."
+                            : "Makes a PDF of everything in this file, including your notes. You can read it before it goes anywhere.")
+                    }
+                }
                 Button("Delete client", role: .destructive) { confirmDelete = true }
                     .confirmationDialog("Delete this client for good?", isPresented: $confirmDelete, titleVisibility: .visible) {
                         Button("Delete", role: .destructive) { Task { deleteFailed = !(await delete(client)) } }
@@ -2121,6 +2396,12 @@ private struct ClientSheet: View {
                 Button("OK") {}
             } message: {
                 Text("Your changes are still here. Check Settings for the reason.")
+            }
+            .sheet(item: $clientFile) { ClientFilePreview(file: $0) }
+            .alert("File not made", isPresented: Binding(get: { !fileProblem.isEmpty }, set: { if !$0 { fileProblem = "" } })) {
+                Button("OK") {}
+            } message: {
+                Text(fileProblem)
             }
             .alert("Not deleted", isPresented: $deleteFailed) {
                 Button("OK") {}
@@ -3969,7 +4250,7 @@ private struct TrafficView: View {
             .cornerRadius(3)
         }
         .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+            AxisMarks(preset: .aligned, values: .automatic(desiredCount: 4)) { _ in
                 AxisGridLine().foregroundStyle(Color.brandBorder)
                 AxisValueLabel(format: days == 1 ? .dateTime.hour() : .dateTime.month().day()).foregroundStyle(Color.brandMuted)
             }
