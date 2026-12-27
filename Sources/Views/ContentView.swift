@@ -1990,8 +1990,13 @@ private enum ClientFilePDF {
                     y = margin
                 }
             }
-            func write(_ text: String, _ font: UIFont, color: UIColor = .black, after: CGFloat = 6) {
-                let line = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+            func write(_ text: String, _ font: UIFont, color: UIColor = .black, after: CGFloat = 6, bullet: Bool = false) {
+                let style = NSMutableParagraphStyle()
+                if bullet { // wrapped lines sit under the words, not under the dot
+                    style.headIndent = 13
+                    style.tabStops = [NSTextTab(textAlignment: .left, location: 13)]
+                }
+                let line = NSAttributedString(string: (bullet ? "•\t" : "") + text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
                 let fit = CGSize(width: width, height: .greatestFiniteMagnitude)
                 let height = ceil(line.boundingRect(with: fit, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height)
                 // A note longer than a whole page is written in two halves.
@@ -2014,6 +2019,7 @@ private enum ClientFilePDF {
                 write(text, .boldSystemFont(ofSize: 16))
             }
             func fact(_ label: String, _ value: String) {
+                room(40) // keeps a label with its first line
                 write(label, bold, after: 1)
                 write(value.isEmpty ? "Nothing saved" : value, body, after: 9)
             }
@@ -2049,27 +2055,33 @@ private enum ClientFilePDF {
             ] { write(line, body) }
 
             heading("Signed consent forms")
-            if forms.isEmpty { write("None signed", body) }
+            write(forms.isEmpty ? "None signed" : "Each one is on its own page after this.", body)
+            // One page per service, each with the agreement and signature. Services signed
+            // together say so, since they share one signature.
             for form in forms {
-                write(form.forms.map(\.title).joined(separator: ", "), .boldSystemFont(ofSize: 14))
                 for part in form.forms {
-                    write("\(part.title): what can happen", bold, after: 3)
-                    for risk in part.risks { write("•  \(risk)", body, after: 3) }
-                    y += 4
-                    write("\(part.title): what to tell Miquel first", bold, after: 3)
-                    for item in part.tellMe { write("•  \(item)", body, after: 3) }
-                    y += 4
-                }
-                write("Agreement", bold, after: 3)
-                for part in form.agreement.components(separatedBy: "\n") where !part.isEmpty { write(part, body) }
-                write("Photos: \(form.photos ? "Allowed" : "Not allowed")", body)
-                write("Signed by \(form.name), \(signedDate(form.signedAt))", bold)
-                if let data = Data(base64Encoded: form.signature), let image = UIImage(data: data), image.size.width > 0 {
-                    let scale = min(220 / image.size.width, 90 / image.size.height)
-                    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-                    room(size.height)
-                    image.draw(in: CGRect(origin: CGPoint(x: margin, y: y), size: size))
-                    y += size.height + 18
+                    context.beginPage()
+                    y = margin
+                    write("Signed consent form", body, color: .darkGray, after: 2)
+                    write(part.title, .boldSystemFont(ofSize: 18), after: 12)
+                    write("What can happen", bold, after: 3)
+                    for risk in part.risks { write(risk, body, after: 3, bullet: true) }
+                    y += 8
+                    write("What to tell Miquel first", bold, after: 3)
+                    for item in part.tellMe { write(item, body, after: 3, bullet: true) }
+                    y += 8
+                    write("Agreement", bold, after: 3)
+                    for text in form.agreement.components(separatedBy: "\n") where !text.isEmpty { write(text, body) }
+                    write("Photos: \(form.photos ? "Allowed" : "Not allowed")", body)
+                    let others = form.forms.filter { $0.id != part.id }.map(\.title)
+                    if !others.isEmpty { write("Signed together with: \(others.joined(separator: ", "))", body) }
+                    write("Signed by \(form.name), \(signedDate(form.signedAt))", bold)
+                    if let data = Data(base64Encoded: form.signature), let image = UIImage(data: data), image.size.width > 0 {
+                        let scale = min(220 / image.size.width, 90 / image.size.height)
+                        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+                        room(size.height)
+                        image.draw(in: CGRect(origin: CGPoint(x: margin, y: y), size: size))
+                    }
                 }
             }
         }
