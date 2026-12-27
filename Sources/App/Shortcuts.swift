@@ -66,7 +66,7 @@ struct TodaysBookingsIntent: AppIntent {
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         let today = try await expectedBookings().filter { Calendar.current.isDateInToday($0.startTime) }
         let lines = today.map {
-            "\($0.startTime.formatted(date: .omitted, time: .shortened)): \($0.clientName ?? "No name"), \($0.title)"
+            "\($0.startTime.formatted(date: .omitted, time: .shortened)): \($0.clientName ?? "No name"), \($0.services)"
         }
         let count = today.count == 1 ? "1 booking today." : "\(today.count) bookings today."
         let text = today.isEmpty ? "Nothing booked today." : ([count] + lines).joined(separator: "\n")
@@ -89,7 +89,7 @@ struct NextClientIntent: AppIntent {
         let time = next.startTime.formatted(date: .omitted, time: .shortened)
         let day = Calendar.current.isDateInToday(next.startTime) ? "today"
             : next.startTime.formatted(.dateTime.weekday(.wide).month(.wide).day())
-        let text = "\(next.clientName ?? "No name"), \(next.title), \(day) at \(time). \(await allergies(next))"
+        let text = "\(next.clientName ?? "No name"), \(next.services), \(day) at \(time). \(await allergies(next))"
         return .result(value: text, dialog: "\(text)")
     }
 

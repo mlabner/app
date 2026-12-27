@@ -33,6 +33,7 @@ private extension ShapeStyle where Self == Color {
 struct BookingItem: Identifiable, Decodable {
     let uid: String
     let title: String
+    let service: String? // everything they picked, when that's more than the title says
     let clientName: String?
     let startTime: Date
     let priceCents: Int?
@@ -45,9 +46,10 @@ struct BookingItem: Identifiable, Decodable {
     let cancelReason: String?
 
     var id: String { uid }
+    var services: String { service ?? title }
 
     enum CodingKeys: String, CodingKey {
-        case uid, title, clientName, startTime, priceCents, email, absent, pending, eventTypeId
+        case uid, title, service, clientName, startTime, priceCents, email, absent, pending, eventTypeId
         case canceledAt, feeCharged, cancelReason
     }
 
@@ -59,6 +61,7 @@ struct BookingItem: Identifiable, Decodable {
         email = try c.decodeIfPresent(String.self, forKey: .email)
         absent = try c.decodeIfPresent(Bool.self, forKey: .absent)
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Appointment"
+        service = try c.decodeIfPresent(String.self, forKey: .service)
         clientName = try c.decodeIfPresent(String.self, forKey: .clientName)
         priceCents = try c.decodeIfPresent(Int.self, forKey: .priceCents)
 
@@ -1150,7 +1153,7 @@ private struct BookingsTab: View {
                             if let selected {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(selected.clientName ?? selected.title).fontWeight(.semibold)
-                                    Text("\(bookingTime(selected)), \(selected.title)")
+                                    Text("\(bookingTime(selected)), \(selected.services)")
                                         .font(.caption).foregroundStyle(.brandMuted)
                                 }
                                 Spacer()
@@ -2532,7 +2535,7 @@ private struct TodayTab: View {
                     if let next {
                         Text(next.clientName ?? next.title).font(.title2.bold())
                         Text(next.startTime.formatted(date: .omitted, time: .shortened))
-                        Text(next.title).foregroundStyle(.brandMuted)
+                        Text(next.services).foregroundStyle(.brandMuted)
                         if let status = statuses[next.uid] {
                             flags(status)
                             if let id = status.clientId, let forms = status.needsForms, !forms.isEmpty {
@@ -2559,6 +2562,7 @@ private struct TodayTab: View {
                     ForEach(today) { item in
                         VStack(alignment: .leading, spacing: 4) {
                             LabeledContent(item.clientName ?? item.title, value: item.startTime.formatted(date: .omitted, time: .shortened))
+                            Text(item.services).font(.caption).foregroundStyle(.brandMuted)
                             if let status = statuses[item.uid] {
                                 flags(status).font(.caption)
                                 if item.uid != next?.uid { punchRow(item, status) }
@@ -3168,7 +3172,7 @@ private struct ScheduleSection: View {
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.clientName ?? item.title).fontWeight(.semibold).foregroundStyle(.brandText)
-                Text("\(bookingTime(item)), \(item.title)").font(.caption).foregroundStyle(.brandMuted)
+                Text("\(bookingTime(item)), \(item.services)").font(.caption).foregroundStyle(.brandMuted)
                 if let canceled = item.canceledAt {
                     Text("Canceled late: \(canceled.formatted(.dateTime.weekday().month().day().hour().minute()))")
                         .font(.caption).foregroundStyle(.brandPink)
@@ -3227,7 +3231,7 @@ private struct ScheduleSection: View {
                     Text(item.clientName ?? item.title).fontWeight(.semibold).foregroundStyle(.brandText)
                     Text(item.startTime.formatted(.dateTime.weekday().month().day().hour().minute()))
                         .font(.caption).foregroundStyle(.brandMuted)
-                    Text(item.absent == true ? "\(item.title), no-show" : item.title)
+                    Text(item.absent == true ? "\(item.services), no-show" : item.services)
                         .font(.caption).foregroundStyle(.brandMuted)
                     if item.pending == true {
                         Text("Not confirmed, waiting for a card").font(.caption).foregroundStyle(.brandPink)
