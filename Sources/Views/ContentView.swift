@@ -1732,7 +1732,7 @@ private func problemText(_ body: String) -> String {
 
 // Opens another app by its ID. Apple has no public way to do this, so it uses a hidden one,
 // which is fine outside the App Store. Returns false if this app is still on screen afterwards.
-@MainActor func openApp(id: String) async -> Bool {
+@MainActor private func openApp(id: String) async -> Bool {
     let getWorkspace = NSSelectorFromString("defaultWorkspace")
     let open = NSSelectorFromString("openApplicationWithBundleID:")
     guard let type = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
@@ -2786,8 +2786,9 @@ private struct WebsiteEditor: View {
             }
         }
         .navigationTitle("Website")
-        .onReceive(NotificationCenter.default.publisher(for: .servicesClosedChanged)) { note in
-            if let closed = note.object as? Bool { site?.closed = closed }
+        .onReceive(NotificationCenter.default.publisher(for: .servicesChanged)) { note in
+            if let closed = note.userInfo?["closed"] as? Bool { site?.closed = closed }
+            if let names = note.userInfo?["hidden"] as? [String] { hidden = Set(names) }
         }
         .task { if site == nil { await load() } }
     }

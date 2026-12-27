@@ -11,8 +11,8 @@ import SwiftUI
 }
 
 extension Notification.Name {
-    // Sent with true when services are off, so an open Website screen can't publish the old setting.
-    static let servicesClosedChanged = Notification.Name("servicesClosedChanged")
+    // Sent with "closed" and "hidden", so an open Website screen can't publish the old switches.
+    static let servicesChanged = Notification.Name("servicesChanged")
 }
 
 private struct ShortcutProblem: Error, CustomLocalizedStringResourceConvertible {
@@ -123,27 +123,85 @@ struct AddReceiptIntent: AppIntent {
     }
 }
 
-struct TakePaymentIntent: AppIntent {
-    static let title: LocalizedStringResource = "Take payment"
-    static let description = IntentDescription("Opens the Stripe Terminal app.")
-    static let openAppWhenRun = true
-
-    @MainActor func perform() async throws -> some IntentResult {
-        // iOS only lets an app on screen open another one, so this waits to be on screen.
-        for _ in 0..<30 where UIApplication.shared.applicationState != .active {
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        guard await openApp(id: "com.stripe.standalonepos.ios") else {
-            throw ShortcutProblem(message: "Stripe Terminal didn't open. Check that it's installed.")
-        }
-        return .result()
-    }
-}
-
 enum ServicesChoice: String, AppEnum {
     case on, off
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "On or off"
     static let caseDisplayRepresentations: [ServicesChoice: DisplayRepresentation] = [.on: "On", .off: "Off"]
+}
+
+private func listed(_ names: [String]) -> String {
+    names.count > 6 ? "\(names.count) services" : names.formatted(.list(type: .and))
+}
+
+private func isAre(_ names: [String]) -> String { names.count == 1 ? "is" : "are" }
+
+private struct WebsiteServices {
+    var site: [String: Any]
+    let names: [String] // in the order they're on the website
+    let hidden: Set<String>
+    let closed: Bool
+
+    @MainActor static func load() async throws -> WebsiteServices {
+        let data = try await callWebsite("/admin/site")
+        guard let site = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hidden = site["hidden"] as? [String], let services = site["services"] as? [[String: Any]] else {
+            throw ShortcutProblem(message: "Your website settings didn't load, so nothing changed.")
+        }
+        var seen = Set<String>()
+        let names = services.compactMap { $0["name"] as? String }.filter { seen.insert($0).inserted }
+        return WebsiteServices(site: site, names: names, hidden: Set(hidden), closed: site["closed"] as? Bool ?? false)
+    }
+
+    // Everything else on the website goes back exactly as it was.
+    @MainActor func save(closed: Bool, hidden: Set<String>) async throws {
+        var body = site
+        body["services"] = nil
+        body["closed"] = closed
+        body["hidden"] = Array(hidden)
+        _ = try await callWebsite("/admin/site", "PUT", body: body, wait: 15)
+        NotificationCenter.default.post(name: .servicesChanged, object: nil, userInfo: ["closed": closed, "hidden": Array(hidden)])
+    }
+}
+
+// Off keeps each service's own switch, so the ones that were already off stay off when you reopen.
+// Turning everything on while booking is already open turns those on too.
+@MainActor private func switchAll(_ choice: ServicesChoice) async throws -> String {
+    let now = try await WebsiteServices.load()
+    if choice == .off {
+        try await now.save(closed: true, hidden: now.hidden)
+        return "All services are off. Nobody can book until you turn them back on."
+    }
+    guard now.closed else {
+        try await now.save(closed: false, hidden: [])
+        return "All services are on."
+    }
+    try await now.save(closed: false, hidden: now.hidden)
+    let stillOff = now.names.filter(now.hidden.contains)
+    return stillOff.isEmpty
+        ? "All services are back on."
+        : "Services are back on. \(listed(stillOff)) \(isAre(stillOff)) still off, like before. Run this again to turn everything on."
+}
+
+@MainActor private func switchSome(_ picked: [String], _ choice: ServicesChoice) async throws -> String {
+    let now = try await WebsiteServices.load()
+    let missing = picked.filter { !now.names.contains($0) }
+    guard missing.isEmpty else {
+        throw ShortcutProblem(message: "\(listed(missing)) \(isAre(missing)) not on your website anymore, so nothing changed. Pick your services again.")
+    }
+    let chosen = now.names.filter(picked.contains)
+    if choice == .off {
+        try await now.save(closed: now.closed, hidden: now.hidden.union(chosen))
+        return "\(listed(chosen)) \(isAre(chosen)) off." + (now.closed ? " All services are off right now too." : "")
+    }
+    guard now.closed else {
+        try await now.save(closed: false, hidden: now.hidden.subtracting(chosen))
+        return "\(listed(chosen)) \(isAre(chosen)) on."
+    }
+    // Everything was off, so only the picked ones come back.
+    try await now.save(closed: false, hidden: Set(now.names).subtracting(chosen))
+    let added = (now.site["added"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+    return "\(listed(chosen)) \(isAre(chosen)) on, and the rest are still off."
+        + (added.isEmpty ? "" : " Services you added yourself show too: \(listed(added)).")
 }
 
 struct AllServicesIntent: AppIntent {
@@ -156,19 +214,54 @@ struct AllServicesIntent: AppIntent {
     var choice: ServicesChoice
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Sends back everything else on the website exactly as it was.
-        let data = try await callWebsite("/admin/site")
-        guard var site = try? JSONSerialization.jsonObject(with: data) as? [String: Any], site["hidden"] is [String] else {
-            throw ShortcutProblem(message: "Your website settings didn't load, so nothing changed.")
-        }
-        let closed = choice == .off
-        site["services"] = nil
-        site["closed"] = closed
-        _ = try await callWebsite("/admin/site", "PUT", body: site, wait: 15)
-        NotificationCenter.default.post(name: .servicesClosedChanged, object: closed)
-        return .result(dialog: closed
-            ? "All services are off. Nobody can book until you turn them back on."
-            : "Services are back on.")
+        let text = try await switchAll(choice)
+        return .result(dialog: "\(text)")
+    }
+}
+
+struct ServiceEntity: AppEntity {
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Service"
+    static let defaultQuery = ServiceQuery()
+    static let all = ServiceEntity(id: "All services")
+
+    let id: String // the service's name on the website
+    var displayRepresentation: DisplayRepresentation { DisplayRepresentation(title: "\(id)") }
+}
+
+struct ServiceQuery: EntityStringQuery {
+    // Names are checked against the website when the action runs.
+    func entities(for identifiers: [String]) async throws -> [ServiceEntity] {
+        identifiers.map { ServiceEntity(id: $0) }
+    }
+
+    func suggestedEntities() async throws -> [ServiceEntity] { try await choices() }
+
+    func entities(matching string: String) async throws -> [ServiceEntity] {
+        try await choices().filter { $0.id.localizedCaseInsensitiveContains(string) }
+    }
+
+    @MainActor private func choices() async throws -> [ServiceEntity] {
+        [.all] + (try await WebsiteServices.load().names.map { ServiceEntity(id: $0) })
+    }
+}
+
+struct ChooseServicesIntent: AppIntent {
+    static let title: LocalizedStringResource = "Turn chosen services on or off"
+    static let description = IntentDescription("Shows or hides the services you pick on your website. Pick All services to change every one. Bookings you already have stay.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+    static var parameterSummary: some ParameterSummary { Summary("Turn \(\.$services) \(\.$choice)") }
+
+    @Parameter(title: "Services", requestValueDialog: "Which services?")
+    var services: [ServiceEntity]
+
+    @Parameter(title: "On or off", requestValueDialog: "Turn them on or off?")
+    var choice: ServicesChoice
+
+    @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
+        let picked = services.map(\.id)
+        guard !picked.isEmpty else { throw ShortcutProblem(message: "Pick at least one service.") }
+        let text = picked.contains(ServiceEntity.all.id) ? try await switchAll(choice) : try await switchSome(picked, choice)
+        return .result(dialog: "\(text)")
     }
 }
 
@@ -187,13 +280,13 @@ struct EstheticsShortcuts: AppShortcutsProvider {
         AppShortcut(intent: AddReceiptIntent(), phrases: [
             "Add a receipt in \(.applicationName)"
         ], shortTitle: "Add a receipt", systemImageName: "camera")
-        AppShortcut(intent: TakePaymentIntent(), phrases: [
-            "Take payment in \(.applicationName)",
-            "Take a payment in \(.applicationName)"
-        ], shortTitle: "Take payment", systemImageName: "creditcard")
         AppShortcut(intent: AllServicesIntent(), phrases: [
             "Turn \(\.$choice) all services in \(.applicationName)",
             "Turn all services \(\.$choice) in \(.applicationName)"
         ], shortTitle: "All services", systemImageName: "power")
+        AppShortcut(intent: ChooseServicesIntent(), phrases: [
+            "Choose services in \(.applicationName)",
+            "Turn some services \(\.$choice) in \(.applicationName)"
+        ], shortTitle: "Choose services", systemImageName: "checklist")
     }
 }
