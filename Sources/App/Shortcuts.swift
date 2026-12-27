@@ -1,0 +1,199 @@
+import AppIntents
+import SwiftUI
+
+// The actions this app adds to the Shortcuts app, Spotlight and Siri.
+// None of them charge, refund or delete anything.
+
+// Asks the open app to show the receipt camera.
+@MainActor @Observable final class ShortcutRequests {
+    static let shared = ShortcutRequests()
+    var openCamera = false
+}
+
+extension Notification.Name {
+    // Sent with true when services are off, so an open Website screen can't publish the old setting.
+    static let servicesClosedChanged = Notification.Name("servicesClosedChanged")
+}
+
+private struct ShortcutProblem: Error, CustomLocalizedStringResourceConvertible {
+    let message: String
+    var localizedStringResource: LocalizedStringResource { "\(message)" }
+}
+
+@MainActor private func callWebsite(_ path: String, _ method: String = "GET", body: [String: Any]? = nil, wait: TimeInterval = 9) async throws -> Data {
+    guard UIApplication.shared.isProtectedDataAvailable else {
+        throw ShortcutProblem(message: "Unlock your device and try again.")
+    }
+    guard let token = KeychainStore.load(), !token.isEmpty else {
+        throw ShortcutProblem(message: "Open Esthetics Admin and save your token in Settings first.")
+    }
+    guard let base = workerBase(UserDefaults.standard.string(forKey: "workerBaseURL") ?? defaultWorkerURL),
+          let url = URL(string: base + path) else {
+        throw ShortcutProblem(message: "The website address in Settings isn't right.")
+    }
+    var request = URLRequest(url: url, timeoutInterval: wait)
+    request.httpMethod = method
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    if let body {
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+    }
+    guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+        throw ShortcutProblem(message: "There was no answer. Check your connection and try again.")
+    }
+    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        throw ShortcutProblem(message: "That didn't work. Open Esthetics Admin to check.")
+    }
+    return data
+}
+
+// Everyone who's expected: no unfinished bookings and no no-shows.
+@MainActor private func expectedBookings() async throws -> [BookingItem] {
+    let data = try await callWebsite("/admin/bookings/recent?limit=100")
+    guard let reply = try? JSONDecoder().decode(BookingsResponse.self, from: data) else {
+        throw ShortcutProblem(message: "Your bookings didn't load. Try again.")
+    }
+    return reply.bookings
+        .filter { $0.pending != true && $0.absent != true }
+        .sorted { $0.startTime < $1.startTime }
+}
+
+struct TodaysBookingsIntent: AppIntent {
+    static let title: LocalizedStringResource = "Today's bookings"
+    static let description = IntentDescription("Tells you who's coming today and when.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+
+    @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        let today = try await expectedBookings().filter { Calendar.current.isDateInToday($0.startTime) }
+        let lines = today.map {
+            "\($0.startTime.formatted(date: .omitted, time: .shortened)): \($0.clientName ?? "No name"), \($0.title)"
+        }
+        let count = today.count == 1 ? "1 booking today." : "\(today.count) bookings today."
+        let text = today.isEmpty ? "Nothing booked today." : ([count] + lines).joined(separator: "\n")
+        return .result(value: text, dialog: "\(text)")
+    }
+}
+
+struct NextClientIntent: AppIntent {
+    static let title: LocalizedStringResource = "Next client"
+    static let description = IntentDescription("Tells you your next client's name, service, time and allergies.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+
+    private struct File: Decodable { let allergies: String }
+
+    @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        // Stays on the current client for 30 minutes after their start time, like the Today tab.
+        guard let next = try await expectedBookings().first(where: { $0.startTime > Date().addingTimeInterval(-30 * 60) }) else {
+            return .result(value: "No clients coming up.", dialog: "No clients coming up.")
+        }
+        let time = next.startTime.formatted(date: .omitted, time: .shortened)
+        let day = Calendar.current.isDateInToday(next.startTime) ? "today"
+            : next.startTime.formatted(.dateTime.weekday(.wide).month(.wide).day())
+        let text = "\(next.clientName ?? "No name"), \(next.title), \(day) at \(time). \(await allergies(next))"
+        return .result(value: text, dialog: "\(text)")
+    }
+
+    // Never sounds like "no allergies" when they just couldn't be checked.
+    @MainActor private func allergies(_ booking: BookingItem) async -> String {
+        let failed = "Their allergies didn't load, so check their client file."
+        let list = [["uid": booking.uid, "name": booking.clientName ?? "", "email": booking.email ?? "", "title": booking.title]]
+        guard let day = try? await callWebsite("/admin/day", "POST", body: ["bookings": list]),
+              let status = try? JSONDecoder().decode(DayReply.self, from: day).results.first else { return failed }
+        guard let id = status.clientId else { return "They don't have a client file, so ask about allergies." }
+        guard let data = try? await callWebsite("/admin/clients/\(id)"),
+              let file = try? JSONDecoder().decode(File.self, from: data) else { return failed }
+        let noted = file.allergies.trimmingCharacters(in: .whitespacesAndNewlines)
+        return noted.isEmpty ? "No allergies written in their file." : "Allergies: \(noted)"
+    }
+}
+
+struct AddReceiptIntent: AppIntent {
+    static let title: LocalizedStringResource = "Add a receipt"
+    static let description = IntentDescription("Opens the receipt camera.")
+    static let openAppWhenRun = true
+
+    @MainActor func perform() async throws -> some IntentResult {
+        // Something open could have unsaved changes or be waiting for a signature.
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        if windows.contains(where: { $0.rootViewController?.presentedViewController != nil }) {
+            throw ShortcutProblem(message: "Close the screen that's open in the app first, so nothing is lost.")
+        }
+        ShortcutRequests.shared.openCamera = true
+        return .result()
+    }
+}
+
+struct TakePaymentIntent: AppIntent {
+    static let title: LocalizedStringResource = "Take payment"
+    static let description = IntentDescription("Opens the Stripe Terminal app.")
+    static let openAppWhenRun = true
+
+    @MainActor func perform() async throws -> some IntentResult {
+        // iOS only lets an app on screen open another one, so this waits to be on screen.
+        for _ in 0..<30 where UIApplication.shared.applicationState != .active {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard await openApp(id: "com.stripe.standalonepos.ios") else {
+            throw ShortcutProblem(message: "Stripe Terminal didn't open. Check that it's installed.")
+        }
+        return .result()
+    }
+}
+
+enum ServicesChoice: String, AppEnum {
+    case on, off
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "On or off"
+    static let caseDisplayRepresentations: [ServicesChoice: DisplayRepresentation] = [.on: "On", .off: "Off"]
+}
+
+struct AllServicesIntent: AppIntent {
+    static let title: LocalizedStringResource = "Turn all services on or off"
+    static let description = IntentDescription("Shows or hides every service on your website. Bookings you already have stay.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+    static var parameterSummary: some ParameterSummary { Summary("Turn all services \(\.$choice)") }
+
+    @Parameter(title: "On or off", requestValueDialog: "Turn all services on or off?")
+    var choice: ServicesChoice
+
+    @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
+        // Sends back everything else on the website exactly as it was.
+        let data = try await callWebsite("/admin/site")
+        guard var site = try? JSONSerialization.jsonObject(with: data) as? [String: Any], site["hidden"] is [String] else {
+            throw ShortcutProblem(message: "Your website settings didn't load, so nothing changed.")
+        }
+        let closed = choice == .off
+        site["services"] = nil
+        site["closed"] = closed
+        _ = try await callWebsite("/admin/site", "PUT", body: site, wait: 15)
+        NotificationCenter.default.post(name: .servicesClosedChanged, object: closed)
+        return .result(dialog: closed
+            ? "All services are off. Nobody can book until you turn them back on."
+            : "Services are back on.")
+    }
+}
+
+struct EstheticsShortcuts: AppShortcutsProvider {
+    static let shortcutTileColor: ShortcutTileColor = .pink
+
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: TodaysBookingsIntent(), phrases: [
+            "Today's bookings in \(.applicationName)",
+            "Who's booked today in \(.applicationName)"
+        ], shortTitle: "Today's bookings", systemImageName: "sun.max")
+        AppShortcut(intent: NextClientIntent(), phrases: [
+            "Next client in \(.applicationName)",
+            "Who's my next client in \(.applicationName)"
+        ], shortTitle: "Next client", systemImageName: "person")
+        AppShortcut(intent: AddReceiptIntent(), phrases: [
+            "Add a receipt in \(.applicationName)"
+        ], shortTitle: "Add a receipt", systemImageName: "camera")
+        AppShortcut(intent: TakePaymentIntent(), phrases: [
+            "Take payment in \(.applicationName)",
+            "Take a payment in \(.applicationName)"
+        ], shortTitle: "Take payment", systemImageName: "creditcard")
+        AppShortcut(intent: AllServicesIntent(), phrases: [
+            "Turn \(\.$choice) all services in \(.applicationName)",
+            "Turn all services \(\.$choice) in \(.applicationName)"
+        ], shortTitle: "All services", systemImageName: "power")
+    }
+}

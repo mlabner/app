@@ -331,9 +331,20 @@ private struct ReceiptPage: Decodable {
     let cursor: String?
 }
 
+let defaultWorkerURL = "https://estheticsbymiquel.cb4vzq9scc.workers.dev"
+
+func workerBase(_ address: String) -> String? {
+    let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    // Keep only https://host, so a pasted path (like /api/stripe-webhook) can't break requests.
+    guard let parts = URLComponents(string: trimmed), parts.scheme == "https",
+          let host = parts.host else { return nil }
+    return "https://" + host
+}
+
 struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @AppStorage("workerBaseURL") private var workerBaseURL = "https://estheticsbymiquel.cb4vzq9scc.workers.dev"
+    @AppStorage("workerBaseURL") private var workerBaseURL = defaultWorkerURL
     @State private var tokenInput = ""
     @State private var statusMessage = "Ready"
 
@@ -507,6 +518,16 @@ struct ContentView: View {
             await loadBookings(quiet: true)
             await syncReceipts()
             await restoreReceipts()
+        }
+        // From the Add a receipt shortcut. The short wait lets the tab finish appearing.
+        .onChange(of: ShortcutRequests.shared.openCamera, initial: true) { _, wanted in
+            guard wanted else { return }
+            ShortcutRequests.shared.openCamera = false
+            tab = .receipts
+            Task {
+                try? await Task.sleep(for: .milliseconds(600))
+                showCamera = true
+            }
         }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
@@ -912,12 +933,7 @@ struct ContentView: View {
     }
 
     private func normalizedBaseURL() -> String? {
-        let trimmed = workerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        // Keep only https://host, so a pasted path (like /api/stripe-webhook) can't break requests.
-        guard let parts = URLComponents(string: trimmed), parts.scheme == "https",
-              let host = parts.host else { return nil }
-        return "https://" + host
+        workerBase(workerBaseURL)
     }
 
     @discardableResult
@@ -999,7 +1015,7 @@ private func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }
 
-private struct BookingsResponse: Decodable {
+struct BookingsResponse: Decodable {
     let bookings: [BookingItem]
     let lateCancels: [BookingItem]?
 }
@@ -1716,7 +1732,7 @@ private func problemText(_ body: String) -> String {
 
 // Opens another app by its ID. Apple has no public way to do this, so it uses a hidden one,
 // which is fine outside the App Store. Returns false if this app is still on screen afterwards.
-@MainActor private func openApp(id: String) async -> Bool {
+@MainActor func openApp(id: String) async -> Bool {
     let getWorkspace = NSSelectorFromString("defaultWorkspace")
     let open = NSSelectorFromString("openApplicationWithBundleID:")
     guard let type = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
@@ -2424,7 +2440,7 @@ private struct ClientSheet: View {
     }
 }
 
-private struct DayStatus: Decodable {
+struct DayStatus: Decodable {
     let uid: String
     let hasCard: Bool
     let clientId: String?
@@ -2441,7 +2457,7 @@ private struct DayStatus: Decodable {
     }
 }
 
-private struct DayReply: Decodable {
+struct DayReply: Decodable {
     let results: [DayStatus]
 }
 
@@ -2770,6 +2786,9 @@ private struct WebsiteEditor: View {
             }
         }
         .navigationTitle("Website")
+        .onReceive(NotificationCenter.default.publisher(for: .servicesClosedChanged)) { note in
+            if let closed = note.object as? Bool { site?.closed = closed }
+        }
         .task { if site == nil { await load() } }
     }
 
