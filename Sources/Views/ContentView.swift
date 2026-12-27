@@ -1973,7 +1973,7 @@ private struct ClientFile: Identifiable {
 }
 
 // Dark text on white, so it prints and reads well anywhere.
-@MainActor private enum ClientFilePDF {
+private enum ClientFilePDF {
     private static let page = CGRect(x: 0, y: 0, width: 612, height: 792) // US Letter
     private static let margin: CGFloat = 54
     private static var width: CGFloat { page.width - margin * 2 }
