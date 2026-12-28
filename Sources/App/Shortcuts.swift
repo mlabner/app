@@ -38,7 +38,7 @@ private struct ShortcutProblem: Error, CustomLocalizedStringResourceConvertible 
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
     }
-    guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+    guard let (data, response) = try? await privateSession.data(for: request) else {
         throw ShortcutProblem(message: "There was no answer. Check your connection and try again.")
     }
     guard (response as? HTTPURLResponse)?.statusCode == 200 else {

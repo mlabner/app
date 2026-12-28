@@ -334,6 +334,14 @@ private struct ReceiptPage: Decodable {
     let cursor: String?
 }
 
+// Keeps replies in memory only. The shared session can save copies in the app's files,
+// and a sandbox escape in another app could read those.
+let privateSession: URLSession = {
+    let setup = URLSessionConfiguration.ephemeral
+    setup.urlCache = nil
+    return URLSession(configuration: setup)
+}()
+
 let defaultWorkerURL = "https://estheticsbymiquel.cb4vzq9scc.workers.dev"
 
 func workerBase(_ address: String) -> String? {
@@ -589,7 +597,7 @@ struct ContentView: View {
         }
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await privateSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(code) else {
                 matchBanner = "Bookings aren't loading. Details are in Settings."
@@ -870,7 +878,7 @@ struct ContentView: View {
               let url = URL(string: base + "/admin/receipts/\(entry.syncId)/photo") else { return nil }
         var req = URLRequest(url: url)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await privateSession.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return UIImage(data: data)
     }
@@ -960,7 +968,7 @@ struct ContentView: View {
         }
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await privateSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let text = String(data: data, encoding: .utf8) ?? ""
             // A later success must not erase the last problem, so it's stamped with the time.
