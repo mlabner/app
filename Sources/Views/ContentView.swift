@@ -370,6 +370,7 @@ struct ContentView: View {
     @State private var selectedBookingUID = ""
     @State private var matchBanner = "Tap Refresh Bookings to load today's schedule."
     @State private var isLoadingBookings = false
+    @State private var bookingsRequest = 0 // only the newest answer is used, so a slow old one can't replace it
     @State private var isChargingNoShow = false
     @State private var bookingNote = "" // shown as an alert on Bookings
     @State private var bookingsLoaded = false
@@ -460,7 +461,7 @@ struct ContentView: View {
                 stale: bookingsStale,
                 isChargingNoShow: isChargingNoShow,
                 statusMessage: statusMessage,
-                onRefresh: { Task { await loadBookings() } },
+                onRefresh: { await loadBookings() },
                 onChargeNoShow: { item, cents in Task { await chargeNoShow(item, cents) } },
                 onAction: { path, body in Task { await runBookingAction(path, body) } },
                 loadSlots: { item, day in await openSlots(for: item, on: day) },
@@ -624,10 +625,12 @@ struct ContentView: View {
             bookingsStale = true
             return
         }
-        isLoadingBookings = true
-        defer { isLoadingBookings = false }
-
         guard let url = URL(string: base + "/admin/bookings/recent?limit=100") else { return }
+        bookingsRequest += 1
+        let request = bookingsRequest
+        isLoadingBookings = true
+        defer { if request == bookingsRequest { isLoadingBookings = false } }
+
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         if let token = KeychainStore.load(), !token.isEmpty {
@@ -636,6 +639,7 @@ struct ContentView: View {
 
         do {
             let (data, resp) = try await privateSession.data(for: req)
+            guard request == bookingsRequest else { return }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(code) else {
                 matchBanner = "Bookings aren't loading. Details are in Settings."
@@ -657,6 +661,7 @@ struct ContentView: View {
             applyNoShowWindowSelection(decoded.bookings)
         } catch {
             if (error as? URLError)?.code == .cancelled || error is CancellationError { return }
+            guard request == bookingsRequest else { return }
             bookingsStale = true
             matchBanner = "Bookings aren't loading. Details are in Settings."
             statusMessage = "Error: \(error.localizedDescription)"
@@ -686,10 +691,18 @@ struct ContentView: View {
     private func runBookingAction(_ path: String, _ body: [String: Any]) async {
         // Lets the question close first, or a quick error message wouldn't show.
         try? await Task.sleep(for: .seconds(0.4))
+        let before = bookings.first { path.contains("/\($0.uid)/") }
         let result = await callWorker(path: path, method: "POST", body: body)
         // Quiet, so the booking you picked stays picked.
         await loadBookings(quiet: true)
         let worked = (200...299).contains(result.status)
+        // Cal.com's list can take a moment to catch up after a move or a cancel.
+        if worked, let before, path.hasSuffix("/reschedule") || path.hasSuffix("/cancel") {
+            for _ in 0..<4 where bookings.contains(where: { $0.uid == before.uid && $0.startTime == before.startTime }) {
+                try? await Task.sleep(for: .seconds(2))
+                await loadBookings(quiet: true)
+            }
+        }
         statusMessage = worked ? "Done" : "Didn't work (HTTP \(result.status)) \(result.body)"
         if !worked {
             bookingNote = result.status == 0 ? "No answer. Tap Refresh and check the booking before you try again." : problemText(result.body)
@@ -1123,7 +1136,7 @@ private struct BookingsTab: View {
     let stale: Bool
     let isChargingNoShow: Bool
     let statusMessage: String
-    let onRefresh: () -> Void
+    let onRefresh: @MainActor () async -> Void
     let onChargeNoShow: (BookingItem, Int) -> Void
     let onAction: (String, [String: Any]) -> Void
     let loadSlots: (BookingItem, Date) async -> [Date]?
@@ -1217,7 +1230,7 @@ private struct BookingsTab: View {
                                 .foregroundStyle(.brandText)
                             Spacer()
                             Button {
-                                onRefresh()
+                                Task { await onRefresh() }
                             } label: {
                                 if isLoadingBookings {
                                     ProgressView().tint(.brandPink)
@@ -1308,6 +1321,8 @@ private struct BookingsTab: View {
             .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Bookings")
+            // Its own task, because redrawing the list cancels the pull-to-refresh one.
+            .refreshable { await Task { await onRefresh() }.value }
             .alert("Not charged", isPresented: Binding(get: { !feeProblem.isEmpty }, set: { if !$0 { feeProblem = "" } })) {
                 Button("OK") {}
             } message: {
