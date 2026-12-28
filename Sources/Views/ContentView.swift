@@ -370,6 +370,8 @@ struct ContentView: View {
     @State private var selectedBookingUID = ""
     @State private var matchBanner = "Tap Refresh Bookings to load today's schedule."
     @State private var isLoadingBookings = false
+    @State private var waitlist: [Waiting]? // nil until it loads
+    @State private var waitlistFailed = false
     @State private var bookingsRequest = 0 // only the newest answer is used, so a slow old one can't replace it
     @State private var isChargingNoShow = false
     @State private var bookingNote = "" // shown as an alert on Bookings
@@ -461,7 +463,13 @@ struct ContentView: View {
                 stale: bookingsStale,
                 isChargingNoShow: isChargingNoShow,
                 statusMessage: statusMessage,
-                onRefresh: { await loadBookings() },
+                onRefresh: {
+                    await loadBookings()
+                    await loadWaitlist()
+                },
+                waitlist: $waitlist,
+                waitlistFailed: waitlistFailed,
+                loadWaitlist: { await loadWaitlist() },
                 onChargeNoShow: { item, cents in Task { await chargeNoShow(item, cents) } },
                 onAction: { path, body in Task { await runBookingAction(path, body) } },
                 loadSlots: { item, day in await openSlots(for: item, on: day) },
@@ -688,6 +696,24 @@ struct ContentView: View {
         matchBanner = match == nil ? "No one is 15–30m late. Tap an appointment to select it." : "Tap an appointment to select it."
     }
 
+    private func loadWaitlist() async {
+        let result = await callWorker(path: "/admin/waitlist", method: "GET", body: nil)
+        if let reply = try? JSONDecoder().decode(WaitlistReply.self, from: Data(result.body.utf8)), result.status == 200 {
+            waitlist = reply.waitlist
+            waitlistFailed = false
+        } else if !Task.isCancelled {
+            waitlistFailed = true
+        }
+    }
+
+    // After you cancel a booking, says who's waiting for a time like that one.
+    private func offerCanceledTime(_ time: Date) {
+        guard time > Date(), !waitlistFailed, let waitlist else { return }
+        let names = waitlist.filter { $0.openTimes.contains(time) }.map(\.name)
+        guard !names.isEmpty else { return }
+        bookingNote = "\(names.prefix(3).formatted(.list(type: .and)))\(names.count > 3 ? " and \(names.count - 3) more" : "") on the waitlist could take \(tacomaTime(time)). Scroll to Waitlist to text them."
+    }
+
     private func runBookingAction(_ path: String, _ body: [String: Any]) async {
         // Lets the question close first, or a quick error message wouldn't show.
         try? await Task.sleep(for: .seconds(0.4))
@@ -704,6 +730,10 @@ struct ContentView: View {
             }
         }
         statusMessage = worked ? "Done" : "Didn't work (HTTP \(result.status)) \(result.body)"
+        if worked, let before, path.hasSuffix("/reschedule") || path.hasSuffix("/cancel") {
+            await loadWaitlist()
+            offerCanceledTime(before.startTime)
+        }
         if !worked {
             bookingNote = result.status == 0 ? "No answer. Tap Refresh and check the booking before you try again." : problemText(result.body)
         }
@@ -1137,6 +1167,9 @@ private struct BookingsTab: View {
     let isChargingNoShow: Bool
     let statusMessage: String
     let onRefresh: @MainActor () async -> Void
+    @Binding var waitlist: [Waiting]?
+    let waitlistFailed: Bool
+    let loadWaitlist: @MainActor () async -> Void
     let onChargeNoShow: (BookingItem, Int) -> Void
     let onAction: (String, [String: Any]) -> Void
     let loadSlots: (BookingItem, Date) async -> [Date]?
@@ -1313,7 +1346,7 @@ private struct BookingsTab: View {
                         loadSlots: loadSlots,
                         api: api
                     )
-
+                    WaitlistSection(waitlist: $waitlist, failed: waitlistFailed, api: api)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -1323,6 +1356,8 @@ private struct BookingsTab: View {
             .navigationTitle("Bookings")
             // Its own task, because redrawing the list cancels the pull-to-refresh one.
             .refreshable { await Task { await onRefresh() }.value }
+            .task { await loadWaitlist() }
+            .reloadOnReturn { await loadWaitlist() }
             .alert("Not charged", isPresented: Binding(get: { !feeProblem.isEmpty }, set: { if !$0 { feeProblem = "" } })) {
                 Button("OK") {}
             } message: {
@@ -3314,6 +3349,163 @@ private struct MoneyTab: View {
             result = "Refunded \(money(cents)) to \(p.label)."
         } else {
             result = explain(reply, "Nothing was refunded.")
+        }
+    }
+}
+
+private struct WaitlistReply: Decodable {
+    let waitlist: [Waiting]
+}
+
+// Someone who joined the waitlist on your website
+private struct Waiting: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let phone: String
+    let services: [String]
+    let days: [String]
+    let times: [String]
+    let note: String?
+    let joinedAt: String
+    let link: String
+    let openings: [String]? // nil when the open times couldn't be loaded
+    var textedAt: String?
+    var textedFor: String?
+
+    var openTimes: [Date] { (openings ?? []).compactMap(serverDate) }
+
+    var when: String {
+        let time = times.count > 1 ? "any time" : times.first == "morning" ? "before noon" : "noon or later"
+        return "\(days.formatted(.list(type: .and, width: .narrow))), \(time)"
+    }
+}
+
+private func serverDate(_ text: String) -> Date? {
+    try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text)
+}
+
+// Always the time at your business, even if your phone is somewhere else.
+private func tacomaTime(_ date: Date) -> String {
+    var style = Date.FormatStyle(locale: Locale(identifier: "en_US")).weekday(.wide).month(.wide).day().hour().minute()
+    style.timeZone = TimeZone(identifier: "America/Los_Angeles") ?? .current
+    return date.formatted(style)
+}
+
+private struct WaitlistSection: View {
+    @Binding var waitlist: [Waiting]?
+    let failed: Bool
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var removing: Waiting?
+    @State private var problem = ""
+
+    // Who was already texted about a time, so two people aren't offered the same one by mistake.
+    private func offered(_ time: Date, besides person: Waiting) -> String {
+        let names = (waitlist ?? []).filter { $0.id != person.id && $0.textedFor.flatMap(serverDate) == time }.map(\.name)
+        return names.isEmpty ? "" : " (texted \(names.joined(separator: ", ")))"
+    }
+
+    private func text(_ person: Waiting, about time: Date) async {
+        let first = person.name.split(separator: " ").first.map(String.init) ?? "there"
+        let message = "Hi \(first)! It's Miquel from Esthetics By Miquel. A spot opened \(tacomaTime(time)) for your \(person.services.formatted(.list(type: .and))). Want it? Book here: \(person.link)&t=\(Int(time.timeIntervalSince1970)) It's first come, first served. Don't need a spot anymore? Just let me know."
+        guard await openMessages(phone: person.phone, message: message) else {
+            problem = "Couldn't open Messages."
+            return
+        }
+        let result = await api("/admin/waitlist/\(person.id)", "PATCH", ["textedFor": time.ISO8601Format(.init(includingFractionalSeconds: true))])
+        guard result.status == 200 else {
+            problem = "The text opened, but the app couldn't save that you texted \(person.name)."
+            return
+        }
+        if let index = waitlist?.firstIndex(where: { $0.id == person.id }) {
+            waitlist?[index].textedFor = time.ISO8601Format(.init(includingFractionalSeconds: true))
+            waitlist?[index].textedAt = Date().ISO8601Format(.init(includingFractionalSeconds: true))
+        }
+    }
+
+    private func remove(_ person: Waiting) async {
+        let result = await api("/admin/waitlist/\(person.id)", "DELETE", nil)
+        if result.status == 200 {
+            waitlist?.removeAll { $0.id == person.id }
+        } else {
+            // Lets the question close first, or this message wouldn't show.
+            try? await Task.sleep(for: .seconds(0.4))
+            problem = "\(person.name) wasn't removed. Check your connection and try again."
+        }
+    }
+
+    private func row(_ person: Waiting) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top) {
+                Text(person.name).fontWeight(.semibold).foregroundStyle(.brandText)
+                Spacer()
+                Button("Remove \(person.name)", systemImage: "xmark.circle.fill") { removing = person }
+                    .labelStyle(.iconOnly)
+                    .foregroundStyle(.brandMuted)
+            }
+            Text(person.services.formatted(.list(type: .and)))
+            Text(person.when)
+            if let note = person.note, !note.isEmpty { Text("They said: \(note)") }
+            if let joined = serverDate(person.joinedAt) {
+                Text("Waiting since \(joined.formatted(.dateTime.month().day()))")
+            }
+            if let at = person.textedAt.flatMap(serverDate), let about = person.textedFor.flatMap(serverDate) {
+                Text("Texted \(at.formatted(.dateTime.month().day())) about \(tacomaTime(about))").foregroundStyle(.brandPink)
+            }
+            if person.openings == nil {
+                Text("Open times didn't load. Pull down to try again.").foregroundStyle(.brandPink)
+            } else if let next = person.openTimes.first {
+                Text("Next opening that fits: \(tacomaTime(next))").foregroundStyle(.brandText)
+                Menu {
+                    ForEach(person.openTimes.prefix(20), id: \.self) { time in
+                        Button(tacomaTime(time) + offered(time, besides: person)) { Task { await text(person, about: time) } }
+                    }
+                } label: {
+                    Label("Text about an opening", systemImage: "message")
+                }
+                .buttonStyle(.bordered)
+                .tint(.brandPink)
+                .padding(.top, 4)
+            } else {
+                Text("No openings fit in the next 30 days.")
+            }
+        }
+        .font(.subheadline)
+        .foregroundStyle(.brandMuted)
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text((waitlist ?? []).isEmpty ? "Waitlist" : "Waitlist (\(waitlist?.count ?? 0))")
+                .font(.headline)
+                .foregroundStyle(.brandText)
+            if failed {
+                Text(waitlist == nil ? "The waitlist didn't load. Pull down to try again." : "Couldn't refresh, so this may be out of date.")
+                    .font(.subheadline).foregroundStyle(.brandPink)
+            }
+            if let waitlist {
+                if waitlist.isEmpty { Text("Nobody's waiting right now.").foregroundStyle(.brandMuted) }
+                ForEach(waitlist) { row($0) }
+            } else if !failed {
+                Text("Loading the waitlist...").foregroundStyle(.brandMuted)
+            }
+        }
+        .confirmationDialog(
+            "Take \(removing?.name ?? "them") off the waitlist? This deletes their info and can't be undone.",
+            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+            titleVisibility: .visible,
+            presenting: removing
+        ) { person in
+            Button("Remove", role: .destructive) { Task { await remove(person) } }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Waitlist", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
+            Button("OK") {}
+        } message: {
+            Text(problem)
         }
     }
 }
