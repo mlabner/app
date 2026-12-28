@@ -372,7 +372,9 @@ struct ContentView: View {
     @State private var isLoadingBookings = false
     @State private var isChargingNoShow = false
     @State private var bookingNote = "" // shown as an alert on Bookings
+    @State private var bookingsLoaded = false
     @State private var bookingsStale = false // the last refresh didn't work
+    @State private var filesSynced = true // false when new booking answers couldn't be added to client files
 
     // Receipts state
     @State private var receiptVendor = ""
@@ -392,6 +394,7 @@ struct ContentView: View {
     @State private var receiptsFailed = false
     @State private var receiptNote = "" // shown as an alert on Receipts
     @State private var isSyncingReceipts = false
+    @State private var syncAgain = false // something changed while a send was running
     // Goes up with every local change, so an older list from the server is never used over it.
     @State private var receiptChanges = 0
 
@@ -417,6 +420,7 @@ struct ContentView: View {
                     statusMessage = "Saved Worker token to Keychain"
                     Task {
                         await loadBookings()
+                        await syncReceipts()
                         await restoreReceipts()
                     }
                 },
@@ -435,6 +439,9 @@ struct ContentView: View {
             if showToday {
                 TodayTab(
                     bookings: bookings,
+                    loaded: bookingsLoaded,
+                    stale: bookingsStale,
+                    filesSynced: filesSynced,
                     api: { path, method, body in await callWorker(path: path, method: method, body: body) },
                     refresh: { await loadBookings() },
                     openSettings: { showSettings = true }
@@ -503,9 +510,16 @@ struct ContentView: View {
             .tabItem { Label("Receipts", systemImage: "doc.text.viewfinder") }
             .tag(AppTab.receipts)
 
-            MoneyTab(receipts: visibleReceipts, receiptsLoaded: receiptsLoaded) { path, method, body in
-                await callWorker(path: path, method: method, body: body)
-            }
+            MoneyTab(
+                receipts: visibleReceipts,
+                receiptsLoaded: receiptsLoaded,
+                receiptsFailed: receiptsFailed,
+                refreshReceipts: {
+                    await syncReceipts()
+                    await restoreReceipts()
+                },
+                api: { path, method, body in await callWorker(path: path, method: method, body: body) }
+            )
             .toolbar(tabBar, for: .tabBar)
             .tabItem { Label("Money", systemImage: "dollarsign.circle") }
             .tag(AppTab.money)
@@ -580,6 +594,15 @@ struct ContentView: View {
                 if receiptsFailed { await restoreReceipts() }
             }
         }
+        .task {
+            // Tries again by itself while a receipt is waiting or the list didn't load.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard KeychainStore.load() != nil else { continue }
+                if receiptLogs.contains(where: { $0.pending == true }) { await syncReceipts() }
+                if receiptsFailed { await restoreReceipts() }
+            }
+        }
     }
 
     private var visibleReceipts: [ReceiptLogEntry] {
@@ -598,6 +621,7 @@ struct ContentView: View {
     private func loadBookings(quiet: Bool = false) async {
         guard let base = normalizedBaseURL() else {
             matchBanner = "Add your address in Settings."
+            bookingsStale = true
             return
         }
         isLoadingBookings = true
@@ -622,6 +646,8 @@ struct ContentView: View {
 
             let decoded = try JSONDecoder().decode(BookingsResponse.self, from: data)
             bookingsStale = false
+            bookingsLoaded = true
+            filesSynced = decoded.clientFilesSynced != false
             lateCancels = decoded.lateCancels
             let all = decoded.bookings + (decoded.lateCancels ?? [])
             if quiet && all.contains(where: { $0.uid == selectedBookingUID }) {
@@ -815,21 +841,27 @@ struct ContentView: View {
         noTax = false
         capturedPhoto = nil
         selectedPhotoItem = nil
-        Task {
-            await syncReceipts()
-            // Another send may have been running already, and it picks this one up too.
-            while isSyncingReceipts { try? await Task.sleep(for: .milliseconds(200)) }
-            if let entry = receiptLogs.first(where: { $0.id == id }), entry.pending == true {
-                receiptNote = entry.httpStatus == 0
-                    ? "This receipt isn't saved yet because there's no connection. Keep the app open and it will send by itself. If the app closes first, you'll have to add it again."
-                    : "This receipt isn't saved yet. Your server didn't accept it. Pull down to try again, and keep the app open until it goes through."
-            }
-        }
+        Task { await sendNow(id, "This receipt isn't saved yet", ifClosed: "you may have to add it again") }
+    }
+
+    // Sends one change and says so if it didn't go through.
+    private func sendNow(_ id: UUID, _ problem: String, ifClosed: String) async {
+        await syncReceipts()
+        // Another send may have been running already, and it picks this one up too.
+        while isSyncingReceipts { try? await Task.sleep(for: .milliseconds(200)) }
+        guard let entry = receiptLogs.first(where: { $0.id == id }), entry.pending == true else { return }
+        let reason = KeychainStore.load() == nil ? "Your token isn't in Settings."
+            : entry.httpStatus == 0 ? "There was no answer from your server."
+            : "Your server didn't accept it."
+        receiptNote = "\(problem). \(reason) Keep the app open and it will keep trying. If the app closes first, \(ifClosed)."
     }
 
     // Sends every new, edited or deleted receipt the server doesn't have yet.
     private func syncReceipts() async {
-        guard !isSyncingReceipts else { return }
+        guard !isSyncingReceipts else {
+            syncAgain = true
+            return
+        }
         isSyncingReceipts = true
         // Asks iOS for a little time to finish if you leave the app.
         let extraTime = ExtraTime()
@@ -837,11 +869,20 @@ struct ContentView: View {
             isSyncingReceipts = false
             extraTime.end()
         }
+        repeat {
+            syncAgain = false
+            await sendWaitingReceipts()
+        } while syncAgain
+    }
 
+    private func sendWaitingReceipts() async {
         var refused: Set<UUID> = []
         while let entry = receiptLogs.first(where: { $0.pending == true && !refused.contains($0.id) }) {
             let result = await sendReceipt(entry)
-            if result.status == 0 { return } // Offline. Tries again when the connection is back.
+            if result.status == 0 { // No answer. Tries again by itself.
+                for index in receiptLogs.indices where receiptLogs[index].pending == true { receiptLogs[index].httpStatus = 0 }
+                return
+            }
             guard let index = receiptLogs.firstIndex(where: { $0.id == entry.id }) else { continue }
             receiptLogs[index].httpStatus = result.status
             guard (200...299).contains(result.status) else {
@@ -878,7 +919,7 @@ struct ContentView: View {
 
     private func sendReceipt(_ entry: ReceiptLogEntry) async -> (status: Int, body: String) {
         if entry.deleted == true {
-            return await callWorker(path: "/admin/receipts/\(entry.syncId)", method: "DELETE", body: nil)
+            return await callWorker(path: "/admin/receipts/\(entry.syncId)", method: "DELETE", body: nil, timeout: 30)
         }
         var payload: [String: Any] = [
             "id": entry.syncId,
@@ -893,7 +934,7 @@ struct ContentView: View {
             payload["photoBase64"] = photo.base64EncodedString()
             payload["photoMimeType"] = "image/jpeg"
         }
-        return await callWorker(path: "/admin/receipts", method: "POST", body: payload)
+        return await callWorker(path: "/admin/receipts", method: "POST", body: payload, timeout: 30)
     }
 
     private func updateReceiptLog(_ updated: ReceiptLogEntry) async {
@@ -906,7 +947,7 @@ struct ContentView: View {
         receiptLogs[index].needsUseTaxReview = updated.needsUseTaxReview
         receiptLogs[index].pending = true
         receiptChanges += 1
-        await syncReceipts()
+        await sendNow(updated.id, "Your changes to this receipt aren't saved yet", ifClosed: "you may have to make them again")
     }
 
     private func loadReceiptPhoto(_ entry: ReceiptLogEntry) async -> UIImage? {
@@ -926,7 +967,7 @@ struct ContentView: View {
         receiptLogs[index].deleted = true
         receiptLogs[index].pending = true
         receiptChanges += 1
-        await syncReceipts()
+        await sendNow(entry.id, "This receipt isn't deleted yet", ifClosed: "it may come back")
     }
 
     private func uploadIndexHTML(from fileURL: URL) async {
@@ -985,7 +1026,7 @@ struct ContentView: View {
     }
 
     @discardableResult
-    private func callWorker(path: String, method: String, body: [String: Any]?) async -> (status: Int, body: String) {
+    private func callWorker(path: String, method: String, body: [String: Any]?, timeout: TimeInterval = 60) async -> (status: Int, body: String) {
         guard let token = KeychainStore.load(), !token.isEmpty else {
             let msg = "Paste your token in Settings first"
             statusMessage = msg
@@ -996,7 +1037,7 @@ struct ContentView: View {
             statusMessage = msg
             return (0, msg)
         }
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         if let body {
@@ -1066,6 +1107,7 @@ private func dismissKeyboard() {
 struct BookingsResponse: Decodable {
     let bookings: [BookingItem]
     let lateCancels: [BookingItem]?
+    let clientFilesSynced: Bool?
 }
 
 private func bookingTime(_ item: BookingItem) -> String {
@@ -2144,6 +2186,8 @@ private enum ClientFilePDF {
                         let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
                         room(size.height)
                         image.draw(in: CGRect(origin: CGPoint(x: margin, y: y), size: size))
+                    } else {
+                        write("The signature couldn't be shown here.", body)
                     }
                 }
             }
@@ -2332,7 +2376,12 @@ private struct ClientSheet: View {
     private func makeFile() async {
         makingFile = true
         defer { makingFile = false }
-        let person = client
+        // The newest copy, in case something was signed or changed on your other device.
+        let latest = await api("/admin/clients/\(client.id)", "GET", nil)
+        guard latest.status == 200, let person = try? JSONDecoder().decode(Client.self, from: Data(latest.body.utf8)) else {
+            fileProblem = "This client's file didn't load. Check your connection and try again."
+            return
+        }
         var forms: [SignedConsent] = []
         for summary in person.consents ?? [] {
             let reply = await api("/admin/clients/\(person.id)/consents/\(summary.id)", "GET", nil)
@@ -2530,12 +2579,17 @@ struct DayReply: Decodable {
 
 private struct TodayTab: View {
     let bookings: [BookingItem]
+    let loaded: Bool
+    let stale: Bool
+    let filesSynced: Bool
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     let refresh: @MainActor () async -> Void
     let openSettings: () -> Void
 
     @State private var statuses: [String: DayStatus] = [:]
+    @State private var dayFailed = false
     @State private var earned: Int?
+    @State private var earnedFailed = false
     @State private var notes: Client?
     @State private var notesFailed = false
     @State private var signing: ConsentRequest?
@@ -2545,6 +2599,14 @@ private struct TodayTab: View {
 
     private var today: [BookingItem] {
         bookings.filter { Calendar.current.isDateInToday($0.startTime) && $0.pending != true }
+    }
+
+    private var unconfirmed: Int {
+        bookings.filter { Calendar.current.isDateInToday($0.startTime) && $0.pending == true }.count
+    }
+
+    private var notLoaded: String {
+        stale ? "Your bookings didn't load. Pull down to try again." : "Loading your bookings..."
     }
 
     // Stays on the current client for 30 minutes after their start time.
@@ -2558,7 +2620,7 @@ private struct TodayTab: View {
     }
 
     private var expected: Int? {
-        statuses.isEmpty && !today.isEmpty ? nil : expectedStatuses.reduce(0) { $0 + ($1.priceCents ?? 0) }
+        !loaded || (expectedStatuses.isEmpty && today.contains { $0.absent != true }) ? nil : expectedStatuses.reduce(0) { $0 + ($1.priceCents ?? 0) }
     }
 
     private var unpriced: Int {
@@ -2588,8 +2650,17 @@ private struct TodayTab: View {
                         Text("Earned today").frame(maxWidth: .infinity, alignment: .leading)
                     }
                 } footer: {
-                    if unpriced > 0 {
-                        Text("Expected leaves out \(unpriced) booking\(unpriced == 1 ? "" : "s") with no set price.")
+                    VStack(alignment: .leading, spacing: 4) {
+                        if unpriced > 0 {
+                            Text("Expected leaves out \(unpriced) booking\(unpriced == 1 ? "" : "s") with no set price.")
+                        }
+                        if loaded && (stale || dayFailed) {
+                            Text("Bookings couldn't refresh, so this may be out of date.").foregroundStyle(.brandPink)
+                        }
+                        if earnedFailed {
+                            Text(earned == nil ? "Earned didn't load. Pull down to try again." : "Earned couldn't refresh, so it may be out of date.")
+                                .foregroundStyle(.brandPink)
+                        }
                     }
                 }
                 Section {
@@ -2611,18 +2682,30 @@ private struct TodayTab: View {
                                 line("Medications", notes.medications)
                                 line("Service notes", notes.serviceNotes)
                                 line("Last visit", notes.visits.first ?? "")
+                                if notesFailed {
+                                    Text("Couldn't refresh these, so they may be out of date.").foregroundStyle(.brandPink)
+                                }
                             } else if status.clientId != nil {
                                 Text(notesFailed ? "Allergies and notes aren't loading. Pull down to refresh, or open their client file." : "Loading allergies and notes...")
                                     .foregroundStyle(notesFailed ? .brandPink : .brandMuted)
                             }
+                        } else {
+                            Text(dayFailed ? "Allergies, card and consent aren't loading. Pull down to refresh, or open their client file." : "Loading allergies and notes...")
+                                .foregroundStyle(dayFailed ? .brandPink : .brandMuted)
+                        }
+                        if !filesSynced {
+                            Text("Answers from new bookings may not be in client files yet. Pull down to try again.").foregroundStyle(.brandPink)
                         }
                     } else {
-                        Text("No more clients today.")
+                        Text(loaded ? "No more clients today." : notLoaded)
                     }
                 }
             } right: {
                 Section("Today's schedule") {
-                    if today.isEmpty { Text("Nothing booked.") }
+                    if today.isEmpty { Text(loaded ? "Nothing booked." : notLoaded) }
+                    if unconfirmed > 0 {
+                        Text("\(unconfirmed) more not confirmed, waiting for a card. See Bookings.").font(.caption).foregroundStyle(.brandPink)
+                    }
                     ForEach(today) { item in
                         VStack(alignment: .leading, spacing: 4) {
                             LabeledContent(item.clientName ?? item.title, value: item.startTime.formatted(date: .omitted, time: .shortened))
@@ -2726,6 +2809,9 @@ private struct TodayTab: View {
             let day = await api("/admin/day", "POST", ["bookings": list])
             if let reply = try? JSONDecoder().decode(DayReply.self, from: Data(day.body.utf8)) {
                 for status in reply.results { statuses[status.uid] = status }
+                dayFailed = false
+            } else if !Task.isCancelled {
+                dayFailed = true
             }
         }
         if let next, let id = statuses[next.uid]?.clientId {
@@ -2741,6 +2827,9 @@ private struct TodayTab: View {
         let result = await api("/admin/money?since=\(start)", "GET", nil)
         if let summary = try? JSONDecoder().decode(MoneySummary.self, from: Data(result.body.utf8)) {
             earned = summary.stripeCents + summary.income.reduce(0) { $0 + $1.cents }
+            earnedFailed = false
+        } else if !Task.isCancelled {
+            earnedFailed = true
         }
     }
 }
@@ -3023,6 +3112,8 @@ private func shortDate(_ seconds: Double) -> String {
 private struct MoneyTab: View {
     let receipts: [ReceiptLogEntry]
     let receiptsLoaded: Bool
+    let receiptsFailed: Bool
+    let refreshReceipts: @MainActor () async -> Void
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
 
     @State private var summary: MoneySummary?
@@ -3059,6 +3150,11 @@ private struct MoneyTab: View {
                         LabeledContent("Cash and payment apps", value: money(other))
                         LabeledContent("Expenses (receipts)", value: receiptsLoaded ? money(expenseCents) : "Not loaded")
                         LabeledContent("Left, before fees and taxes", value: receiptsLoaded ? money(s.stripeCents + other - expenseCents) : "Not loaded")
+                        if !receiptsLoaded && receiptsFailed {
+                            Text("Your receipts didn't load. Pull down to try again.").foregroundStyle(.brandPink)
+                        } else if receiptsFailed {
+                            Text("Your receipts couldn't refresh, so expenses may be out of date.").foregroundStyle(.brandPink)
+                        }
                         if s.incomplete { Text("Stripe total is partial: too many payments to load.") }
                     }
                     Section("Stripe balance") {
@@ -3117,7 +3213,13 @@ private struct MoneyTab: View {
                     if let url = URL(string: "https://dashboard.stripe.com/") { UIApplication.shared.open(url) }
                 }
             }
-            .refreshable { await load() }
+            .refreshable {
+                // Its own task, because redrawing the list cancels the pull-to-refresh one.
+                await Task {
+                    await refreshReceipts()
+                    await load()
+                }.value
+            }
             .task { await load() }
             .reloadOnReturn { await load() }
             .alert("Refund payment?", isPresented: Binding(get: { refunding != nil }, set: { if !$0 { refunding = nil } }), presenting: refunding) { p in
@@ -3668,6 +3770,11 @@ private struct ReceiptsTab: View {
                 Columns {
                     if loaded && !logs.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
+                            if failed {
+                                Text("Couldn't refresh, so this list and the export may be out of date.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.brandPink)
+                            }
                             Text("This year: \(sum(thisYear.map(\.total))) spent")
                                 .font(.headline)
                                 .foregroundStyle(.brandText)
@@ -3820,7 +3927,9 @@ private struct ReceiptsTab: View {
                                         .font(.caption)
                                         .foregroundStyle(.brandMuted)
                                     if entry.pending == true {
-                                        Text("Not saved yet. Keep the app open and it will send by itself.")
+                                        Text(entry.httpStatus >= 300
+                                            ? "Not saved yet. Your server didn't accept it. Keep the app open and it will keep trying."
+                                            : "Not saved yet. Keep the app open and it will send by itself.")
                                             .font(.caption)
                                             .foregroundStyle(.brandPink)
                                     }
@@ -4721,7 +4830,7 @@ private struct CameraPickerView: UIViewControllerRepresentable {
         let photo: Data?
     }
 
-    static let waiting: [Waiting] = {
+    private(set) static var waiting: [Waiting] = {
         guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
         // Unreadable means leave it be, in case there's a receipt in there.
         guard let saved = try? JSONDecoder().decode([ReceiptLogEntry].self, from: data) else { return [] }
@@ -4741,6 +4850,8 @@ private struct CameraPickerView: UIViewControllerRepresentable {
     }
 
     static func sent(_ id: UUID) {
+        // Or a second window on the iPad would send it again.
+        waiting.removeAll { $0.entry.id == id }
         guard let data = UserDefaults.standard.data(forKey: key),
               let saved = try? JSONDecoder().decode([ReceiptLogEntry].self, from: data) else { return }
         try? FileManager.default.removeItem(at: file(id))
