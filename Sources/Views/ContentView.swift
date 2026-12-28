@@ -2723,9 +2723,7 @@ private struct TodayTab: View {
                         Text(next.services).foregroundStyle(.brandMuted)
                         if let status = statuses[next.uid] {
                             flags(status)
-                            if let id = status.clientId, let forms = status.needsForms, !forms.isEmpty {
-                                Button("Sign consent form") { signing = ConsentRequest(id: id, forms: forms) }
-                            }
+                            consentButton(next, status)
                             punchRow(next, status)
                             if let notes, notes.id == status.clientId {
                                 line("Allergies", notes.allergies)
@@ -2762,7 +2760,11 @@ private struct TodayTab: View {
                             Text(item.services).font(.caption).foregroundStyle(.brandMuted)
                             if let status = statuses[item.uid] {
                                 flags(status).font(.caption)
-                                if item.uid != next?.uid { punchRow(item, status) }
+                                // The next client's buttons are on their card.
+                                if item.uid != next?.uid {
+                                    consentButton(item, status)
+                                    punchRow(item, status)
+                                }
                             }
                         }
                     }
@@ -2812,6 +2814,15 @@ private struct TodayTab: View {
                 else if !status.consentSigned { Text("Consent form not signed") }
             }
             .foregroundStyle(.brandPink)
+        }
+    }
+
+    // Opens the forms this booking still needs. It stays until they're signed, even after the appointment starts.
+    @ViewBuilder private func consentButton(_ item: BookingItem, _ status: DayStatus) -> some View {
+        if item.absent != true, let id = status.clientId, let forms = status.needsForms, !forms.isEmpty {
+            // Bordered, so tapping elsewhere in the row doesn't press it.
+            Button("Sign consent form", systemImage: "signature") { signing = ConsentRequest(id: id, forms: forms) }
+                .buttonStyle(.bordered)
         }
     }
 
