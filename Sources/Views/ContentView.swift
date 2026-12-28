@@ -3407,14 +3407,12 @@ private struct WaitlistSection: View {
 
     private func text(_ person: Waiting, about time: Date) async {
         let first = person.name.split(separator: " ").first.map(String.init) ?? "there"
-        struct Reply: Decodable { let link: String }
+        struct Reply: Decodable { let message: String }
         let sent = time.ISO8601Format(.init(includingFractionalSeconds: true))
         let short = await api("/admin/waitlist/\(person.id)/link", "POST", ["time": sent])
-        // The long link goes to the same place, so a hiccup here doesn't stop the text.
-        let link = (try? JSONDecoder().decode(Reply.self, from: Data(short.body.utf8)))?.link
-            ?? "\(person.link)&t=\(Int(time.timeIntervalSince1970))"
-        // The link goes last, so Messages can turn it into a preview card.
-        let message = "Hi \(first)! It's Miquel from Esthetics By Miquel. A spot opened \(tacomaTime(time)) for your \(person.services.formatted(.list(type: .and))). It's first come, first served. Don't need a spot anymore? Just let me know. Want it? Book here: \(link)"
+        // Your website writes the text. If it doesn't answer, this one has a longer link to the same place.
+        let message = (try? JSONDecoder().decode(Reply.self, from: Data(short.body.utf8)))?.message
+            ?? "Hi \(first)! It's Esthetics By Miquel. A spot opened \(tacomaTime(time)) for your \(person.services.formatted(.list(type: .and))). It's first come, first served. Don't need a spot anymore? Just let me know. Want it? Book here: \(person.link)&t=\(Int(time.timeIntervalSince1970))"
         guard await openMessages(phone: person.phone, message: message) else {
             problem = "Couldn't open Messages."
             return
