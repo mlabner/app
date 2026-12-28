@@ -39,7 +39,9 @@ private struct ShortcutProblem: Error, CustomLocalizedStringResourceConvertible 
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
     }
     guard let (data, response) = try? await privateSession.data(for: request) else {
-        throw ShortcutProblem(message: "There was no answer. Check your connection and try again.")
+        throw ShortcutProblem(message: method == "PUT"
+            ? "There was no answer, so it may or may not have changed. Check your website."
+            : "There was no answer. Check your connection and try again.")
     }
     guard (response as? HTTPURLResponse)?.statusCode == 200 else {
         throw ShortcutProblem(message: "That didn't work. Open Esthetics Admin to check.")
@@ -47,15 +49,24 @@ private struct ShortcutProblem: Error, CustomLocalizedStringResourceConvertible 
     return data
 }
 
-// Everyone who's expected: no unfinished bookings and no no-shows.
-@MainActor private func expectedBookings() async throws -> [BookingItem] {
+private struct Schedule {
+    let expected: [BookingItem] // no unfinished bookings and no no-shows
+    let unconfirmedToday: Int
+    let filesSynced: Bool
+}
+
+@MainActor private func loadSchedule() async throws -> Schedule {
     let data = try await callWebsite("/admin/bookings/recent?limit=100")
     guard let reply = try? JSONDecoder().decode(BookingsResponse.self, from: data) else {
         throw ShortcutProblem(message: "Your bookings didn't load. Try again.")
     }
-    return reply.bookings
-        .filter { $0.pending != true && $0.absent != true }
-        .sorted { $0.startTime < $1.startTime }
+    return Schedule(
+        expected: reply.bookings
+            .filter { $0.pending != true && $0.absent != true }
+            .sorted { $0.startTime < $1.startTime },
+        unconfirmedToday: reply.bookings.filter { $0.pending == true && Calendar.current.isDateInToday($0.startTime) }.count,
+        filesSynced: reply.clientFilesSynced != false
+    )
 }
 
 struct TodaysBookingsIntent: AppIntent {
@@ -64,12 +75,15 @@ struct TodaysBookingsIntent: AppIntent {
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        let today = try await expectedBookings().filter { Calendar.current.isDateInToday($0.startTime) }
+        let schedule = try await loadSchedule()
+        let today = schedule.expected.filter { Calendar.current.isDateInToday($0.startTime) }
         let lines = today.map {
             "\($0.startTime.formatted(date: .omitted, time: .shortened)): \($0.clientName ?? "No name"), \($0.services)"
         }
         let count = today.count == 1 ? "1 booking today." : "\(today.count) bookings today."
-        let text = today.isEmpty ? "Nothing booked today." : ([count] + lines).joined(separator: "\n")
+        let waiting = schedule.unconfirmedToday
+        let more = waiting == 0 ? [] : ["\(waiting) more \(waiting == 1 ? "isn't" : "aren't") confirmed yet."]
+        let text = ((today.isEmpty ? ["Nothing booked today."] : [count] + lines) + more).joined(separator: "\n")
         return .result(value: text, dialog: "\(text)")
     }
 }
@@ -83,13 +97,15 @@ struct NextClientIntent: AppIntent {
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         // Stays on the current client for 30 minutes after their start time, like the Today tab.
-        guard let next = try await expectedBookings().first(where: { $0.startTime > Date().addingTimeInterval(-30 * 60) }) else {
+        let schedule = try await loadSchedule()
+        guard let next = schedule.expected.first(where: { $0.startTime > Date().addingTimeInterval(-30 * 60) }) else {
             return .result(value: "No clients coming up.", dialog: "No clients coming up.")
         }
         let time = next.startTime.formatted(date: .omitted, time: .shortened)
         let day = Calendar.current.isDateInToday(next.startTime) ? "today"
             : next.startTime.formatted(.dateTime.weekday(.wide).month(.wide).day())
         let text = "\(next.clientName ?? "No name"), \(next.services), \(day) at \(time). \(await allergies(next))"
+            + (schedule.filesSynced ? "" : " Answers from new bookings may not be in client files yet, so check the booking too.")
         return .result(value: text, dialog: "\(text)")
     }
 

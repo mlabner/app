@@ -19,7 +19,8 @@ struct EstheticsAdminApp: App {
         }
         if let address = old.string(forKey: "workerBaseURL") {
             KeychainStore.address = address
-            old.removeObject(forKey: "workerBaseURL")
+            // Only once the Keychain really has it
+            if address.isEmpty || KeychainStore.address == address { old.removeObject(forKey: "workerBaseURL") }
         }
         for key in old.dictionaryRepresentation().keys where key.hasPrefix("shortcut-com.stripe") { old.removeObject(forKey: key) }
         PrivacyCover.shared.start()
