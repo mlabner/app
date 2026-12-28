@@ -27,7 +27,7 @@ private struct ShortcutProblem: Error, CustomLocalizedStringResourceConvertible 
     guard let token = KeychainStore.load(), !token.isEmpty else {
         throw ShortcutProblem(message: "Open Esthetics Admin and save your token in Settings first.")
     }
-    guard let base = workerBase(UserDefaults.standard.string(forKey: "workerBaseURL") ?? defaultWorkerURL),
+    guard let base = workerBase(KeychainStore.address),
           let url = URL(string: base + path) else {
         throw ShortcutProblem(message: "The website address in Settings isn't right.")
     }
