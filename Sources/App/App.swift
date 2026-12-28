@@ -2,7 +2,8 @@ import SwiftUI
 
 @main
 struct EstheticsAdminApp: App {
-    // Clears copies older versions saved, and any exports left over from last time.
+    // Nothing stays on the phone except the token in the Keychain. This clears what older versions
+    // left, plus anything iOS put in the temporary folder, like camera photos.
     init() {
         let files = FileManager.default
         if let id = Bundle.main.bundleIdentifier {
@@ -10,6 +11,18 @@ struct EstheticsAdminApp: App {
         }
         let exports = (try? files.contentsOfDirectory(at: files.temporaryDirectory, includingPropertiesForKeys: nil)) ?? []
         for file in exports { try? files.removeItem(at: file) }
+
+        let old = UserDefaults.standard
+        if old.data(forKey: OldReceipts.key) != nil {
+            // App switcher pictures from before the app covered itself
+            try? files.removeItem(at: .libraryDirectory.appending(path: "SplashBoard/Snapshots"))
+        }
+        if let address = old.string(forKey: "workerBaseURL") {
+            KeychainStore.address = address
+            old.removeObject(forKey: "workerBaseURL")
+        }
+        for key in old.dictionaryRepresentation().keys where key.hasPrefix("shortcut-com.stripe") { old.removeObject(forKey: key) }
+        PrivacyCover.shared.start()
     }
 
     var body: some Scene {

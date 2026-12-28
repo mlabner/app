@@ -355,7 +355,7 @@ func workerBase(_ address: String) -> String? {
 
 struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @AppStorage("workerBaseURL") private var workerBaseURL = defaultWorkerURL
+    @State private var workerBaseURL = KeychainStore.address
     @State private var tokenInput = ""
     @State private var statusMessage = "Ready"
 
@@ -385,7 +385,12 @@ struct ContentView: View {
     @State private var showCamera = false
     @State private var isOCRRunning = false
     @State private var isSavingReceipt = false
-    @State private var receiptLogs: [ReceiptLogEntry] = ReceiptLogStore.load()
+    // Receipts live on the server. Here they're only in memory.
+    @State private var receiptLogs = OldReceipts.waiting.map(\.entry)
+    @State private var receiptPhotos = OldReceipts.photos // not uploaded yet
+    @State private var receiptsLoaded = false
+    @State private var receiptsFailed = false
+    @State private var receiptNote = "" // shown as an alert on Receipts
     @State private var isSyncingReceipts = false
     // Goes up with every local change, so an older list from the server is never used over it.
     @State private var receiptChanges = 0
@@ -477,6 +482,8 @@ struct ContentView: View {
                 isSavingReceipt: isSavingReceipt,
                 statusMessage: statusMessage,
                 logs: visibleReceipts,
+                loaded: receiptsLoaded,
+                failed: receiptsFailed,
                 onSaveReceipt: { Task { await saveReceipt() } },
                 onClearPhoto: { capturedPhoto = nil },
                 onUpdateLog: { updated in Task { await updateReceiptLog(updated) } },
@@ -487,11 +494,16 @@ struct ContentView: View {
                     await restoreReceipts()
                 }
             )
+            .alert("Receipts", isPresented: Binding(get: { !receiptNote.isEmpty }, set: { if !$0 { receiptNote = "" } })) {
+                Button("OK") {}
+            } message: {
+                Text(receiptNote)
+            }
             .toolbar(tabBar, for: .tabBar)
             .tabItem { Label("Receipts", systemImage: "doc.text.viewfinder") }
             .tag(AppTab.receipts)
 
-            MoneyTab(receipts: visibleReceipts) { path, method, body in
+            MoneyTab(receipts: visibleReceipts, receiptsLoaded: receiptsLoaded) { path, method, body in
                 await callWorker(path: path, method: method, body: body)
             }
             .toolbar(tabBar, for: .tabBar)
@@ -525,6 +537,7 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings, onDismiss: { tokenInput = "" }) { settingsScreen }
         .tint(.brandPink)
         .preferredColorScheme(.dark)
+        .onChange(of: workerBaseURL) { _, address in KeychainStore.address = address }
         .reloadOnReturn {
             await loadBookings(quiet: true)
             await syncReceipts()
@@ -564,6 +577,7 @@ struct ContentView: View {
             // Runs at launch and each time the connection comes back.
             for await path in NWPathMonitor() where path.status == .satisfied {
                 await syncReceipts()
+                if receiptsFailed { await restoreReceipts() }
             }
         }
     }
@@ -715,13 +729,7 @@ struct ContentView: View {
         }
     }
 
-    private func saveReceiptLogs() {
-        receiptChanges += 1
-        ReceiptLogStore.save(receiptLogs)
-    }
-
-    // Matches this device to the server: new, edited and deleted receipts from your other
-    // device. Anything still waiting to be sent from here is left alone.
+    // Loads your receipts from the server. Anything still waiting to be sent from here is left alone.
     private func restoreReceipts() async {
         let startedAt = receiptChanges
         var server: [ReceiptPage.Item] = []
@@ -731,12 +739,15 @@ struct ContentView: View {
             if let next = cursor?.addingPercentEncoding(withAllowedCharacters: .alphanumerics) { path += "?cursor=\(next)" }
             let result = await callWorker(path: path, method: "GET", body: nil)
             guard result.status == 200,
-                  let page = try? JSONDecoder().decode(ReceiptPage.self, from: Data(result.body.utf8)) else { return }
+                  let page = try? JSONDecoder().decode(ReceiptPage.self, from: Data(result.body.utf8)) else {
+                receiptsFailed = true
+                return
+            }
             server += page.receipts
             cursor = page.cursor
         } while cursor != nil
         // Something changed here while that was loading, so the answer may already be old.
-        guard startedAt == receiptChanges else { return }
+        guard startedAt == receiptChanges else { return await restoreReceipts() }
 
         let parser = ISO8601DateFormatter()
         parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -764,19 +775,23 @@ struct ContentView: View {
             if let index { logs[index] = entry } else { logs.append(entry) }
         }
         receiptLogs = logs.sorted { $0.timestamp > $1.timestamp }
-        ReceiptLogStore.save(receiptLogs)
+        receiptsLoaded = true
+        receiptsFailed = false
     }
 
-    // Saved on the phone first, then sent, so bad signal can't lose a receipt or its photo.
+    // Kept in memory until the server has it. Nothing is written to the phone, so it warns you if it can't send.
     private func saveReceipt() async {
         dismissKeyboard()
         isSavingReceipt = true
         defer { isSavingReceipt = false }
 
         let id = UUID()
-        if let photo = capturedPhoto, !ReceiptPhotoStore.save(photo, for: id) {
-            statusMessage = "Couldn't save the receipt photo. This device may be out of storage."
-            return
+        if let photo = capturedPhoto {
+            guard let jpeg = photo.jpegData(compressionQuality: 0.72) else {
+                receiptNote = "That photo couldn't be used, so nothing was saved. Take it again."
+                return
+            }
+            receiptPhotos[id] = jpeg
         }
         receiptLogs.insert(ReceiptLogEntry(
             id: id,
@@ -792,7 +807,7 @@ struct ContentView: View {
             serverResponse: "",
             pending: true
         ), at: 0)
-        saveReceiptLogs()
+        receiptChanges += 1
 
         receiptVendor = ""
         receiptTotal = ""
@@ -800,14 +815,28 @@ struct ContentView: View {
         noTax = false
         capturedPhoto = nil
         selectedPhotoItem = nil
-        Task { await syncReceipts() }
+        Task {
+            await syncReceipts()
+            // Another send may have been running already, and it picks this one up too.
+            while isSyncingReceipts { try? await Task.sleep(for: .milliseconds(200)) }
+            if let entry = receiptLogs.first(where: { $0.id == id }), entry.pending == true {
+                receiptNote = entry.httpStatus == 0
+                    ? "This receipt isn't saved yet because there's no connection. Keep the app open and it will send by itself. If the app closes first, you'll have to add it again."
+                    : "This receipt isn't saved yet. Your server didn't accept it. Pull down to try again, and keep the app open until it goes through."
+            }
+        }
     }
 
     // Sends every new, edited or deleted receipt the server doesn't have yet.
     private func syncReceipts() async {
         guard !isSyncingReceipts else { return }
         isSyncingReceipts = true
-        defer { isSyncingReceipts = false }
+        // Asks iOS for a little time to finish if you leave the app.
+        let extraTime = ExtraTime()
+        defer {
+            isSyncingReceipts = false
+            extraTime.end()
+        }
 
         var refused: Set<UUID> = []
         while let entry = receiptLogs.first(where: { $0.pending == true && !refused.contains($0.id) }) {
@@ -817,25 +846,33 @@ struct ContentView: View {
             receiptLogs[index].httpStatus = result.status
             guard (200...299).contains(result.status) else {
                 refused.insert(entry.id)
-                ReceiptLogStore.save(receiptLogs)
                 continue
             }
             if entry.deleted == true {
                 receiptLogs.remove(at: index)
-                ReceiptPhotoStore.delete(entry.id)
+                receiptPhotos[entry.id] = nil
+                OldReceipts.sent(entry.id)
             } else {
                 let saved = try? JSONDecoder().decode(ReceiptSaveResponse.self, from: Data(result.body.utf8))
                 receiptLogs[index].serverId = saved?.id ?? entry.syncId
-                // Only let go of the phone's copy once the server says it has the photo.
-                if saved?.photoKey != nil { ReceiptPhotoStore.delete(entry.id) }
-                receiptLogs[index].hasPhoto = saved?.photoKey != nil || ReceiptPhotoStore.data(for: entry.id) != nil
+                receiptLogs[index].hasPhoto = saved?.photoKey != nil || receiptPhotos[entry.id] != nil
+                // Only let go of the photo once the server says it has it.
+                if receiptPhotos[entry.id] != nil {
+                    guard saved?.photoKey != nil else {
+                        refused.insert(entry.id)
+                        receiptChanges += 1
+                        continue
+                    }
+                    receiptPhotos[entry.id] = nil
+                }
+                OldReceipts.sent(entry.id)
                 // Edited or deleted while it was sending: leave it waiting so that goes out too.
                 let current = receiptLogs[index]
                 if current.deleted != true && current.hasSameDetails(as: entry) {
                     receiptLogs[index].pending = nil
                 }
             }
-            saveReceiptLogs()
+            receiptChanges += 1
         }
     }
 
@@ -852,7 +889,7 @@ struct ContentView: View {
             "category": entry.category,
             "needsUseTaxReview": entry.needsUseTaxReview
         ]
-        if let photo = ReceiptPhotoStore.data(for: entry.id) {
+        if let photo = receiptPhotos[entry.id] {
             payload["photoBase64"] = photo.base64EncodedString()
             payload["photoMimeType"] = "image/jpeg"
         }
@@ -868,12 +905,12 @@ struct ContentView: View {
         receiptLogs[index].category = updated.category
         receiptLogs[index].needsUseTaxReview = updated.needsUseTaxReview
         receiptLogs[index].pending = true
-        saveReceiptLogs()
+        receiptChanges += 1
         await syncReceipts()
     }
 
     private func loadReceiptPhoto(_ entry: ReceiptLogEntry) async -> UIImage? {
-        if let data = ReceiptPhotoStore.data(for: entry.id) { return UIImage(data: data) }
+        if let data = receiptPhotos[entry.id] { return UIImage(data: data) }
         guard let token = KeychainStore.load(), let base = normalizedBaseURL(),
               let url = URL(string: base + "/admin/receipts/\(entry.syncId)/photo") else { return nil }
         var req = URLRequest(url: url)
@@ -888,7 +925,7 @@ struct ContentView: View {
         guard let index = receiptLogs.firstIndex(where: { $0.id == entry.id }) else { return }
         receiptLogs[index].deleted = true
         receiptLogs[index].pending = true
-        saveReceiptLogs()
+        receiptChanges += 1
         await syncReceipts()
     }
 
@@ -1762,7 +1799,7 @@ private struct OpenAppButton: View {
     let icon: String
     let appName: String
     let appID: String
-    @AppStorage private var useShortcut: Bool
+    @State private var useShortcut = false // until the app closes
     @State private var failed = false
     @State private var opening = false
 
@@ -1771,7 +1808,6 @@ private struct OpenAppButton: View {
         self.icon = icon
         self.appName = appName
         self.appID = appID
-        _useShortcut = AppStorage(wrappedValue: false, "shortcut-\(appID)")
     }
 
     var body: some View {
@@ -2115,6 +2151,33 @@ private enum ClientFilePDF {
     }
 }
 
+// These go straight from memory to the share sheet.
+private struct PDFExport: Transferable {
+    let name: String
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .pdf) { $0.data }.suggestedFileName { $0.name }
+    }
+}
+
+private struct CSVExport: Transferable {
+    let logs: [ReceiptLogEntry]
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .commaSeparatedText) { Data($0.text.utf8) }.suggestedFileName("receipts.csv")
+    }
+
+    private var text: String {
+        func q(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+        let rows = logs.map { e in
+            [e.timestamp.ISO8601Format(), e.vendor, e.total, e.taxPaid, e.category,
+             e.needsUseTaxReview ? "yes" : "no"].map(q).joined(separator: ",")
+        }
+        return (["date,vendor,total,tax_paid,category,use_tax_review"] + rows).joined(separator: "\n")
+    }
+}
+
 private struct PDFPages: UIViewRepresentable {
     let data: Data
 
@@ -2132,7 +2195,6 @@ private struct PDFPages: UIViewRepresentable {
 private struct ClientFilePreview: View {
     let file: ClientFile
     @Environment(\.dismiss) private var dismiss
-    @State private var link: URL?
     @State private var emailing = false
     @State private var note = ""
 
@@ -2156,7 +2218,7 @@ private struct ClientFilePreview: View {
                             .brandProminentButton()
                             .tint(.brandPink)
                         }
-                        if let link { ShareLink(canEmail ? "Send another way" : "Send", item: link) }
+                        ShareLink(canEmail ? "Send another way" : "Send", item: PDFExport(name: file.fileName, data: file.data), preview: SharePreview(file.fileName))
                     }
                     .padding()
                     .frame(maxWidth: .infinity)
@@ -2166,12 +2228,6 @@ private struct ClientFilePreview: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("Close") { dismiss() } }
         }
-        .task {
-            // The share sheet needs a real file. It's locked with the device and removed on close.
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(file.fileName)
-            if (try? file.data.write(to: url, options: [.atomic, .completeFileProtection])) != nil { link = url }
-        }
-        .onDisappear { if let link { try? FileManager.default.removeItem(at: link) } }
         .sheet(isPresented: $emailing) {
             ClientFileEmail(file: file) { result in
                 emailing = false
@@ -2966,6 +3022,7 @@ private func shortDate(_ seconds: Double) -> String {
 
 private struct MoneyTab: View {
     let receipts: [ReceiptLogEntry]
+    let receiptsLoaded: Bool
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
 
     @State private var summary: MoneySummary?
@@ -3000,8 +3057,8 @@ private struct MoneyTab: View {
                     Section("This year") {
                         LabeledContent("Stripe, after refunds", value: money(s.stripeCents))
                         LabeledContent("Cash and payment apps", value: money(other))
-                        LabeledContent("Expenses (receipts)", value: money(expenseCents))
-                        LabeledContent("Left, before fees and taxes", value: money(s.stripeCents + other - expenseCents))
+                        LabeledContent("Expenses (receipts)", value: receiptsLoaded ? money(expenseCents) : "Not loaded")
+                        LabeledContent("Left, before fees and taxes", value: receiptsLoaded ? money(s.stripeCents + other - expenseCents) : "Not loaded")
                         if s.incomplete { Text("Stripe total is partial: too many payments to load.") }
                     }
                     Section("Stripe balance") {
@@ -3556,6 +3613,8 @@ private struct ReceiptsTab: View {
     let isSavingReceipt: Bool
     let statusMessage: String
     let logs: [ReceiptLogEntry]
+    let loaded: Bool
+    let failed: Bool
     let onSaveReceipt: () -> Void
     let onClearPhoto: () -> Void
     let onUpdateLog: (ReceiptLogEntry) -> Void
@@ -3574,18 +3633,6 @@ private struct ReceiptsTab: View {
     private func sum(_ values: [String]) -> String {
         let total = values.compactMap { Double($0.replacingOccurrences(of: ",", with: "")) }.reduce(0, +)
         return String(format: "$%.2f", total)
-    }
-
-    private func csvFile() -> URL {
-        func q(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
-        let rows = logs.map { e in
-            [e.timestamp.ISO8601Format(), e.vendor, e.total, e.taxPaid, e.category,
-             e.needsUseTaxReview ? "yes" : "no"].map(q).joined(separator: ",")
-        }
-        let csv = (["date,vendor,total,tax_paid,category,use_tax_review"] + rows).joined(separator: "\n")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("receipts.csv")
-        try? csv.write(to: url, atomically: true, encoding: .utf8)
-        return url
     }
 
     private var takePhotoButton: some View {
@@ -3619,7 +3666,7 @@ private struct ReceiptsTab: View {
         NavigationStack {
             ScrollView {
                 Columns {
-                    if !logs.isEmpty {
+                    if loaded && !logs.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("This year: \(sum(thisYear.map(\.total))) spent")
                                 .font(.headline)
@@ -3627,7 +3674,7 @@ private struct ReceiptsTab: View {
                             Text("Tax paid \(sum(thisYear.map(\.taxPaid))). Use-tax review: \(sum(thisYear.filter(\.needsUseTaxReview).map(\.total))) in purchases.")
                                 .font(.footnote)
                                 .foregroundStyle(.brandMuted)
-                            ShareLink("Export all receipts (CSV)", item: csvFile())
+                            ShareLink("Export all receipts (CSV)", item: CSVExport(logs: logs), preview: SharePreview("receipts.csv"))
                         }
                     }
 
@@ -3739,12 +3786,14 @@ private struct ReceiptsTab: View {
                     )
                 } right: {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Logged Receipts (\(logs.count))")
+                        Text(loaded ? "Logged Receipts (\(logs.count))" : "Logged Receipts")
                             .font(.headline)
                             .foregroundStyle(.brandPink)
 
-                        if logs.isEmpty {
-                            Text("Logged entries will appear here after you tap Log Receipt.")
+                        if !loaded || logs.isEmpty {
+                            Text(loaded ? "Logged entries will appear here after you tap Log Receipt."
+                                : failed ? "Your receipts didn't load. Check your connection, then pull down to try again."
+                                : "Loading your receipts...")
                                 .font(.subheadline)
                                 .foregroundStyle(.brandMuted)
                                 .padding()
@@ -3754,7 +3803,8 @@ private struct ReceiptsTab: View {
                                     RoundedRectangle(cornerRadius: 22)
                                         .stroke(Color.brandBorder, lineWidth: 1)
                                 )
-                        } else {
+                        }
+                        if !logs.isEmpty {
                             ForEach(logs) { entry in
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack {
@@ -3770,14 +3820,9 @@ private struct ReceiptsTab: View {
                                         .font(.caption)
                                         .foregroundStyle(.brandMuted)
                                     if entry.pending == true {
-                                        Text("Not backed up yet. It will send by itself.")
+                                        Text("Not saved yet. Keep the app open and it will send by itself.")
                                             .font(.caption)
                                             .foregroundStyle(.brandPink)
-                                    } else if entry.serverId == nil {
-                                        // Failed in an older version, which didn't keep the photo.
-                                        Button("Only on this device. Back it up") { onUpdateLog(entry) }
-                                            .font(.caption)
-                                            .tint(.brandPink)
                                     }
                                     Text(entry.timestamp.formatted(date: .abbreviated, time: .shortened))
                                         .font(.caption)
@@ -4651,42 +4696,107 @@ private struct CameraPickerView: UIViewControllerRepresentable {
     }
 }
 
-// Photos of receipts that haven't reached the server yet.
-enum ReceiptPhotoStore {
+// Keeps the app running for a moment after you leave it.
+@MainActor private final class ExtraTime {
+    private var task = UIBackgroundTaskIdentifier.invalid
+
+    init() {
+        task = UIApplication.shared.beginBackgroundTask { [weak self] in self?.end() }
+    }
+
+    func end() {
+        guard task != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(task)
+        task = .invalid
+    }
+}
+
+// Versions before 0.52 kept receipts on the phone. This sends any the server doesn't have yet,
+// and deletes each one from the phone only after the server has it.
+@MainActor enum OldReceipts {
+    static let key = "esthetics.receipt.logs.v1"
+
+    struct Waiting {
+        var entry: ReceiptLogEntry
+        let photo: Data?
+    }
+
+    static let waiting: [Waiting] = {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+        // Unreadable means leave it be, in case there's a receipt in there.
+        guard let saved = try? JSONDecoder().decode([ReceiptLogEntry].self, from: data) else { return [] }
+        let found = saved.compactMap { entry -> Waiting? in
+            let photo = try? Data(contentsOf: file(entry.id))
+            guard entry.pending == true || entry.serverId == nil || photo != nil else { return nil }
+            var entry = entry
+            entry.pending = true
+            return Waiting(entry: entry, photo: photo)
+        }
+        keep(found.map(\.entry))
+        return found
+    }()
+
+    static var photos: [UUID: Data] {
+        Dictionary(waiting.compactMap { item in item.photo.map { (item.entry.id, $0) } }) { first, _ in first }
+    }
+
+    static func sent(_ id: UUID) {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let saved = try? JSONDecoder().decode([ReceiptLogEntry].self, from: data) else { return }
+        try? FileManager.default.removeItem(at: file(id))
+        keep(saved.filter { $0.id != id })
+    }
+
+    private static func keep(_ entries: [ReceiptLogEntry]) {
+        if entries.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
     private static func file(_ id: UUID) -> URL {
         URL.applicationSupportDirectory.appending(path: "receipt-\(id.uuidString).jpg")
     }
-
-    static func save(_ image: UIImage, for id: UUID) -> Bool {
-        guard let jpeg = image.jpegData(compressionQuality: 0.72) else { return false }
-        do {
-            try FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
-            try jpeg.write(to: file(id), options: .atomic)
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    static func data(for id: UUID) -> Data? { try? Data(contentsOf: file(id)) }
-    static func delete(_ id: UUID) { try? FileManager.default.removeItem(at: file(id)) }
 }
 
-enum ReceiptLogStore {
-    private static let key = "esthetics.receipt.logs.v1"
+// Covers the app when you leave it, so the picture iOS saves for the app switcher shows no client info.
+// It's a window of its own, so it also covers anything open on top, like a client's file.
+@MainActor final class PrivacyCover: NSObject {
+    static let shared = PrivacyCover()
+    private var covers: [ObjectIdentifier: UIWindow] = [:]
 
-    static func load() -> [ReceiptLogEntry] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let decoded = try? JSONDecoder().decode([ReceiptLogEntry].self, from: data) else {
-            return []
-        }
-        return decoded
+    func start() {
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(cover), name: UIScene.didEnterBackgroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(uncover), name: UIScene.willEnterForegroundNotification, object: nil)
     }
 
-    static func save(_ logs: [ReceiptLogEntry]) {
-        if let data = try? JSONEncoder().encode(logs) {
-            UserDefaults.standard.set(data, forKey: key)
-        }
+    @objc private func cover(_ note: Notification) {
+        guard let scene = note.object as? UIWindowScene else { return }
+        let screen = UIViewController()
+        screen.view.backgroundColor = UIColor(Color.brandBg)
+        let name = UILabel()
+        name.text = "Esthetics Admin"
+        name.font = .preferredFont(forTextStyle: .title2)
+        name.textColor = UIColor(Color.brandPink)
+        name.translatesAutoresizingMaskIntoConstraints = false
+        screen.view.addSubview(name)
+        NSLayoutConstraint.activate([
+            name.centerXAnchor.constraint(equalTo: screen.view.centerXAnchor),
+            name.centerYAnchor.constraint(equalTo: screen.view.centerYAnchor)
+        ])
+        let window = UIWindow(windowScene: scene)
+        window.windowLevel = .alert + 1
+        window.rootViewController = screen
+        window.isHidden = false
+        window.layoutIfNeeded()
+        covers[ObjectIdentifier(scene)] = window
+    }
+
+    @objc private func uncover(_ note: Notification) {
+        guard let scene = note.object as? UIWindowScene else { return }
+        covers.removeValue(forKey: ObjectIdentifier(scene))?.isHidden = true
     }
 }
 
@@ -4694,7 +4804,7 @@ enum KeychainStore {
     private static let service = "esthetics.admin.worker"
     private static let account = "admin_token"
 
-    private static func item(iCloud: Bool) -> [String: Any] {
+    private static func item(iCloud: Bool, account: String = KeychainStore.account) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -4703,8 +4813,8 @@ enum KeychainStore {
         ]
     }
 
-    private static func write(_ value: String, iCloud: Bool) -> Bool {
-        let query = item(iCloud: iCloud)
+    private static func write(_ value: String, iCloud: Bool, account: String = KeychainStore.account) -> Bool {
+        let query = item(iCloud: iCloud, account: account)
         let change: [String: Any] = [kSecValueData as String: Data(value.utf8)]
         let status = SecItemUpdate(query as CFDictionary, change as CFDictionary)
         guard status == errSecItemNotFound else { return status == errSecSuccess }
@@ -4717,8 +4827,22 @@ enum KeychainStore {
         return write(value, iCloud: false)
     }
 
-    static func load(fromICloud: Bool = false) -> String? {
-        var query = item(iCloud: fromICloud)
+    // Your website's address, only saved if you change it in Settings.
+    static var address: String {
+        get { read(item(iCloud: false, account: "address")) ?? defaultWorkerURL }
+        set {
+            if newValue.isEmpty || newValue == defaultWorkerURL {
+                SecItemDelete(item(iCloud: false, account: "address") as CFDictionary)
+            } else {
+                _ = write(newValue, iCloud: false, account: "address")
+            }
+        }
+    }
+
+    static func load(fromICloud: Bool = false) -> String? { read(item(iCloud: fromICloud)) }
+
+    private static func read(_ item: [String: Any]) -> String? {
+        var query = item
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var found: CFTypeRef?
