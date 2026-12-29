@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 @main
 struct EstheticsAdminApp: App {
@@ -24,6 +25,7 @@ struct EstheticsAdminApp: App {
         }
         for key in old.dictionaryRepresentation().keys where key.hasPrefix("shortcut-com.stripe") { old.removeObject(forKey: key) }
         PrivacyCover.shared.start()
+        UNUserNotificationCenter.current().delegate = ReminderTaps.shared
     }
 
     var body: some Scene {

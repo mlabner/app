@@ -8,6 +8,7 @@ import SwiftUI
 @MainActor @Observable final class ShortcutRequests {
     static let shared = ShortcutRequests()
     var openCamera = false
+    var openInventory = false // from tapping a supply reminder
 }
 
 extension Notification.Name {
