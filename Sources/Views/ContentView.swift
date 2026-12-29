@@ -4606,7 +4606,6 @@ private struct InventoryList<Switcher: View>: View {
                 } label: {
                     Text("\(shown(item))")
                         .font(.title3.bold().monospacedDigit())
-                        .underline(pattern: .dot, color: .brandMuted)
                         .foregroundStyle(item.isLow ? .brandPink : .brandText)
                         .frame(minWidth: 40, minHeight: 44)
                         .contentShape(Rectangle())
