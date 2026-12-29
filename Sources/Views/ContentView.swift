@@ -4429,6 +4429,53 @@ private struct StockItem: Decodable, Identifiable, Hashable {
     }
 }
 
+// Tap to count by one, or hold to keep going, faster the longer you hold.
+private struct CountButton: View {
+    let icon: String
+    let label: String
+    let step: @MainActor () -> Bool // false when it can't go any further
+
+    @State private var pressed = false
+    @State private var held = false
+
+    private struct Look: ButtonStyle {
+        @Binding var pressed: Bool
+        @Environment(\.isEnabled) private var isEnabled
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .frame(width: 54, height: 44)
+                .foregroundStyle(.brandPink)
+                .background(Color.brandPink.opacity(configuration.isPressed ? 0.45 : 0.25), in: Capsule())
+                .opacity(isEnabled ? 1 : 0.4)
+                .onChange(of: configuration.isPressed) { _, now in pressed = now }
+        }
+    }
+
+    var body: some View {
+        Button {
+            // Letting go after a hold shouldn't count one more.
+            if held { held = false } else { _ = step() }
+        } label: {
+            Image(systemName: icon)
+        }
+        .buttonStyle(Look(pressed: $pressed))
+        .accessibilityLabel(label)
+        .task(id: pressed) {
+            guard pressed else { return }
+            held = false
+            try? await Task.sleep(for: .milliseconds(400))
+            var times = 0
+            while !Task.isCancelled {
+                held = true
+                guard step() else { return }
+                times += 1
+                try? await Task.sleep(for: .milliseconds(times < 8 ? 120 : times < 30 ? 50 : 20))
+            }
+        }
+    }
+}
+
 // Reminders are set again whenever any of this changes.
 private struct ReminderPlan: Hashable {
     let on: Bool
@@ -4447,6 +4494,10 @@ private struct InventoryList<Switcher: View>: View {
     @State private var editing: StockItem?
     @State private var adding = false
     @State private var blocked = false // notifications are off in iPhone Settings
+    @State private var unsent: [String: Int] = [:] // taps that are saved together after a short pause
+    @State private var typing: StockItem?
+    @State private var typed = ""
+    @Environment(\.scenePhase) private var scenePhase
     @State private var problem = ""
 
     private func setReminders(_ on: Bool) {
@@ -4481,6 +4532,41 @@ private struct InventoryList<Switcher: View>: View {
         "Shopping list\n" + shopping.map { "- \($0.name) (\($0.count) left)" + ($0.lastBought.isEmpty ? "" : ": \($0.lastBought)") }.joined(separator: "\n")
     }
 
+    private func shown(_ item: StockItem) -> Int { item.count + unsent[item.id, default: 0] }
+
+    private func count(_ item: StockItem, by step: Int) -> Bool {
+        // The list may have changed since the button was drawn.
+        guard let now = stock?.first(where: { $0.id == item.id }), (0...9999).contains(shown(now) + step) else { return false }
+        unsent[item.id, default: 0] += step
+        return true
+    }
+
+    private func sendCounts() {
+        for id in unsent.keys {
+            let extraTime = ExtraTime()
+            Task {
+                // Taken off here, right as the real count changes, so the number never flickers.
+                if let add = unsent.removeValue(forKey: id), add != 0, let message = await change(id, ["add": add]) {
+                    problem = message
+                }
+                extraTime.end()
+            }
+        }
+    }
+
+    private func saveTyped(_ item: StockItem) {
+        guard let number = Int(typed.trimmingCharacters(in: .whitespaces)), (0...9999).contains(number) else {
+            Task {
+                // Lets the question close first, or this message wouldn't show.
+                try? await Task.sleep(for: .seconds(0.4))
+                problem = "The count didn't change. Type a whole number from 0 to 9999."
+            }
+            return
+        }
+        unsent[item.id] = nil
+        save(item, ["set": ["count": number]])
+    }
+
     private func save(_ item: StockItem, _ body: [String: Any]) {
         Task { if let message = await change(item.id, body) { problem = message } }
     }
@@ -4496,7 +4582,13 @@ private struct InventoryList<Switcher: View>: View {
     private func row(_ item: StockItem) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
-                Button { editing = item } label: {
+                Button {
+                    // The edit screen starts from the count on screen.
+                    var now = item
+                    now.count = shown(item)
+                    sendCounts()
+                    editing = now
+                } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.name).font(.body.weight(.semibold)).foregroundStyle(.brandText).multilineTextAlignment(.leading)
                         Text("Edit").font(.caption).foregroundStyle(.brandPink)
@@ -4506,14 +4598,23 @@ private struct InventoryList<Switcher: View>: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Edit \(item.name)")
-                countButton("minus", "Use one \(item.name)") { save(item, ["add": -1]) }
-                    .disabled(item.count == 0)
-                Text("\(item.count)")
-                    .font(.title3.bold().monospacedDigit())
-                    .foregroundStyle(item.isLow ? .brandPink : .brandText)
-                    .frame(minWidth: 32)
-                    .accessibilityLabel("\(item.count) left")
-                countButton("plus", "Add one \(item.name)") { save(item, ["add": 1]) }
+                CountButton(icon: "minus", label: "Use one \(item.name)") { count(item, by: -1) }
+                    .disabled(shown(item) == 0)
+                Button {
+                    typed = ""
+                    typing = item
+                } label: {
+                    Text("\(shown(item))")
+                        .font(.title3.bold().monospacedDigit())
+                        .underline(pattern: .dot, color: .brandMuted)
+                        .foregroundStyle(item.isLow ? .brandPink : .brandText)
+                        .frame(minWidth: 40, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(shown(item)) \(item.name) left")
+                .accessibilityHint("Type a new number")
+                CountButton(icon: "plus", label: "Add one \(item.name)") { count(item, by: 1) }
             }
             if item.isLow {
                 Text(item.count == 0 ? "All out" : "Running low").font(.caption).foregroundStyle(.brandPink)
@@ -4531,15 +4632,6 @@ private struct InventoryList<Switcher: View>: View {
                     .disabled(item.opened == isoDay(Date()))
             }
         }
-    }
-
-    private func countButton(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon).frame(width: 30, height: 30)
-        }
-        .buttonStyle(.bordered)
-        .tint(.brandPink)
-        .accessibilityLabel(label)
     }
 
     var body: some View {
@@ -4622,6 +4714,24 @@ private struct InventoryList<Switcher: View>: View {
         .refreshable { await Task { await load() }.value }
         .task { await load() }
         .reloadOnReturn { await load() }
+        // Saves once you stop tapping, or right away if you leave.
+        .task(id: unsent) {
+            guard !unsent.isEmpty else { return }
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            sendCounts()
+        }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { sendCounts() } }
+        .onDisappear { sendCounts() }
+        .alert(
+            "How many \(typing?.name ?? "")?",
+            isPresented: Binding(get: { typing != nil }, set: { if !$0 { typing = nil } }),
+            presenting: typing
+        ) { item in
+            TextField("\(shown(item)) now", text: $typed).keyboardType(.numberPad)
+            Button("Save") { saveTyped(item) }
+            Button("Cancel", role: .cancel) {}
+        }
         .sheet(item: $editing) { item in
             NavigationStack { StockEditor(item: item, store: "", change: change, delete: delete) }.tint(.brandPink)
         }
