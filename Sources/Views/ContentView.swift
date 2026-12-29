@@ -2703,8 +2703,9 @@ private struct TodayTab: View {
     @State private var punchProblem = ""
     @State private var rewarding: BookingItem?
 
+    // No-shows leave this screen. They stay in Bookings, where you can undo it.
     private var today: [BookingItem] {
-        bookings.filter { Calendar.current.isDateInToday($0.startTime) && $0.pending != true }
+        bookings.filter { Calendar.current.isDateInToday($0.startTime) && $0.pending != true && $0.absent != true }
     }
 
     private var unconfirmed: Int {
@@ -2720,13 +2721,12 @@ private struct TodayTab: View {
         today.first { $0.startTime > Date().addingTimeInterval(-30 * 60) }
     }
 
-    // No-shows aren't expected to pay, so they're left out.
     private var expectedStatuses: [DayStatus] {
-        today.filter { $0.absent != true }.compactMap { statuses[$0.uid] }
+        today.compactMap { statuses[$0.uid] }
     }
 
     private var expected: Int? {
-        !loaded || (expectedStatuses.isEmpty && today.contains { $0.absent != true }) ? nil : expectedStatuses.reduce(0) { $0 + ($1.priceCents ?? 0) }
+        !loaded || (expectedStatuses.isEmpty && !today.isEmpty) ? nil : expectedStatuses.reduce(0) { $0 + ($1.priceCents ?? 0) }
     }
 
     private var unpriced: Int {
@@ -2806,7 +2806,7 @@ private struct TodayTab: View {
                 }
             } right: {
                 Section("Today's schedule") {
-                    if today.isEmpty { Text(loaded ? "Nothing booked." : notLoaded) }
+                    if today.isEmpty { Text(loaded ? "No clients today." : notLoaded) }
                     if unconfirmed > 0 {
                         Text("\(unconfirmed) more not confirmed, waiting for a card. See Bookings.").font(.caption).foregroundStyle(.brandPink)
                     }
@@ -2875,7 +2875,7 @@ private struct TodayTab: View {
 
     // Opens the forms this booking still needs. It stays until they're signed, even after the appointment starts.
     @ViewBuilder private func consentButton(_ item: BookingItem, _ status: DayStatus) -> some View {
-        if item.absent != true, let id = status.clientId, let forms = status.needsForms, !forms.isEmpty {
+        if let id = status.clientId, let forms = status.needsForms, !forms.isEmpty {
             // Bordered, so tapping elsewhere in the row doesn't press it.
             Button("Sign consent form", systemImage: "signature") { signing = ConsentRequest(id: id, forms: forms) }
                 .buttonStyle(.bordered)
@@ -2884,7 +2884,7 @@ private struct TodayTab: View {
 
     // One punch for each appointment. A full card gives its reward first.
     @ViewBuilder private func punchRow(_ item: BookingItem, _ status: DayStatus) -> some View {
-        if let punches = status.punches, item.absent != true {
+        if let punches = status.punches {
             HStack {
                 PunchDots(count: punches.count, visits: punches.visits)
                 Spacer()
