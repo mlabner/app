@@ -375,6 +375,7 @@ struct ContentView: View {
     @State private var stockSaving = 0 // changes on their way to the server
     @State private var stockUnsure = false // the counts need a fresh look once those are done
     @State private var showInventory = false
+    @State private var remindersOn = KeychainStore.supplyReminders
     @State private var stockFrom: String? // the store on the receipt you just saved
     @State private var waitlist: [Waiting]? // nil until it loads
     @State private var waitlistFailed = false
@@ -516,6 +517,7 @@ struct ContentView: View {
                     await restoreReceipts()
                 },
                 showInventory: $showInventory,
+                remindersOn: $remindersOn,
                 stockFrom: $stockFrom,
                 stock: stock,
                 stockFailed: stockFailed,
@@ -609,6 +611,21 @@ struct ContentView: View {
                 await loadBookings()
             }
             await restoreReceipts()
+        }
+        .onChange(of: ShortcutRequests.shared.openInventory, initial: true) { _, wanted in
+            guard wanted else { return }
+            ShortcutRequests.shared.openInventory = false
+            tab = .receipts
+            showInventory = true
+        }
+        // Your other device may have changed the inventory, so reminders get a fresh look here too.
+        .task { if remindersOn { await loadStock() } }
+        .reloadOnReturn { if remindersOn && !(tab == .receipts && showInventory) { await loadStock() } }
+        .task(id: ReminderPlan(on: remindersOn, stock: stock)) {
+            // A short wait, so quick taps on + and - only set them once.
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, remindersOn, let stock else { return }
+            await SupplyReminders.set(low: stock.filter(\.isLow).count, dates: stock.filter { $0.count > 0 }.compactMap(\.useBy))
         }
         .task {
             // Runs at launch and each time the connection comes back.
@@ -4022,6 +4039,7 @@ private struct ReceiptsTab: View {
     let loadPhoto: @MainActor (ReceiptLogEntry) async -> UIImage?
     let refresh: @MainActor () async -> Void
     @Binding var showInventory: Bool
+    @Binding var remindersOn: Bool
     @Binding var stockFrom: String?
     let stock: [StockItem]?
     let stockFailed: Bool
@@ -4085,7 +4103,7 @@ private struct ReceiptsTab: View {
             Group {
                 if showInventory {
                     InventoryList(
-                        switcher: switcher, stock: stock, failed: stockFailed, load: loadStock, change: changeStock, delete: deleteStock
+                        switcher: switcher, remindersOn: $remindersOn, stock: stock, failed: stockFailed, load: loadStock, change: changeStock, delete: deleteStock
                     )
                 } else {
                     receiptScreen
@@ -4411,8 +4429,15 @@ private struct StockItem: Decodable, Identifiable, Hashable {
     }
 }
 
+// Reminders are set again whenever any of this changes.
+private struct ReminderPlan: Hashable {
+    let on: Bool
+    let stock: [StockItem]?
+}
+
 private struct InventoryList<Switcher: View>: View {
     let switcher: Switcher
+    @Binding var remindersOn: Bool
     let stock: [StockItem]?
     let failed: Bool
     let load: @MainActor () async -> Void
@@ -4421,7 +4446,22 @@ private struct InventoryList<Switcher: View>: View {
 
     @State private var editing: StockItem?
     @State private var adding = false
+    @State private var blocked = false // notifications are off in iPhone Settings
     @State private var problem = ""
+
+    private func setReminders(_ on: Bool) {
+        remindersOn = on
+        KeychainStore.supplyReminders = on
+        blocked = false
+        guard on else { return SupplyReminders.clear() }
+        Task {
+            guard await !SupplyReminders.allow() else { return }
+            remindersOn = false
+            KeychainStore.supplyReminders = false
+            SupplyReminders.clear()
+            blocked = true
+        }
+    }
 
     private var items: [StockItem] {
         (stock ?? []).sorted {
@@ -4548,6 +4588,21 @@ private struct InventoryList<Switcher: View>: View {
                         }
                     })
                 }
+                card(VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Supply reminders", isOn: Binding(get: { remindersOn }, set: { setReminders($0) }))
+                        .tint(.brandPink)
+                        .foregroundStyle(.brandText)
+                    Text("Sundays at 6 PM if anything is low, and at 10 AM when something goes bad in 2 weeks or that day. Only on this device.")
+                        .font(.caption)
+                        .foregroundStyle(.brandMuted)
+                    if blocked {
+                        Text("Notifications are off for this app.").font(.caption).foregroundStyle(.brandPink)
+                        Button("Open iPhone Settings") {
+                            if let url = URL(string: UIApplication.openNotificationSettingsURLString) { UIApplication.shared.open(url) }
+                        }
+                        .font(.caption)
+                    }
+                })
             } right: {
                 if stock?.isEmpty == true {
                     Text("Nothing here yet. Add what you keep in stock, like lash trays, glue, wax and gloves.")
@@ -5763,6 +5818,18 @@ enum KeychainStore {
                 SecItemDelete(item(iCloud: false, account: "address") as CFDictionary)
             } else {
                 _ = write(newValue, iCloud: false, account: "address")
+            }
+        }
+    }
+
+    // Supply reminders on or off, for this device only
+    static var supplyReminders: Bool {
+        get { read(item(iCloud: false, account: "supplyReminders")) == "on" }
+        set {
+            if newValue {
+                _ = write("on", iCloud: false, account: "supplyReminders")
+            } else {
+                SecItemDelete(item(iCloud: false, account: "supplyReminders") as CFDictionary)
             }
         }
     }
