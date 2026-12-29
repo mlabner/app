@@ -52,7 +52,7 @@ import UserNotifications
 }
 
 // Opens the inventory when you tap a reminder.
-final class ReminderTaps: NSObject, UNUserNotificationCenterDelegate {
+final class ReminderTaps: NSObject, UNUserNotificationCenterDelegate, Sendable {
     static let shared = ReminderTaps()
 
     func userNotificationCenter(
