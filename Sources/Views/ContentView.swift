@@ -182,7 +182,7 @@ private struct SideMenu: View {
         VStack(spacing: 8) {
             if showToday { item("Today", "sun.max", .today) }
             item("Bookings", "calendar", .bookings)
-            item("Receipts", "doc.text.viewfinder", .receipts)
+            item("Supplies", "shippingbox", .receipts)
             item("Money", "dollarsign.circle", .money)
             item("Clients", "person.2", .clients)
             Spacer()
@@ -370,6 +370,12 @@ struct ContentView: View {
     @State private var selectedBookingUID = ""
     @State private var matchBanner = "Tap Refresh Bookings to load today's schedule."
     @State private var isLoadingBookings = false
+    @State private var stock: [StockItem]? // the inventory, nil until it loads
+    @State private var stockFailed = false
+    @State private var stockSaving = 0 // changes on their way to the server
+    @State private var stockUnsure = false // the counts need a fresh look once those are done
+    @State private var showInventory = false
+    @State private var stockFrom: String? // the store on the receipt you just saved
     @State private var waitlist: [Waiting]? // nil until it loads
     @State private var waitlistFailed = false
     @State private var bookingsRequest = 0 // only the newest answer is used, so a slow old one can't replace it
@@ -508,7 +514,14 @@ struct ContentView: View {
                 refresh: {
                     await syncReceipts()
                     await restoreReceipts()
-                }
+                },
+                showInventory: $showInventory,
+                stockFrom: $stockFrom,
+                stock: stock,
+                stockFailed: stockFailed,
+                loadStock: { await loadStock() },
+                changeStock: { id, body in await changeStock(id, body) },
+                deleteStock: { id in await deleteStock(id) }
             )
             .alert("Receipts", isPresented: Binding(get: { !receiptNote.isEmpty }, set: { if !$0 { receiptNote = "" } })) {
                 Button("OK") {}
@@ -516,7 +529,7 @@ struct ContentView: View {
                 Text(receiptNote)
             }
             .toolbar(tabBar, for: .tabBar)
-            .tabItem { Label("Receipts", systemImage: "doc.text.viewfinder") }
+            .tabItem { Label("Supplies", systemImage: "shippingbox") }
             .tag(AppTab.receipts)
 
             MoneyTab(
@@ -571,6 +584,7 @@ struct ContentView: View {
             guard wanted else { return }
             ShortcutRequests.shared.openCamera = false
             tab = .receipts
+            showInventory = false
             Task {
                 try? await Task.sleep(for: .milliseconds(600))
                 showCamera = true
@@ -694,6 +708,66 @@ struct ContentView: View {
         let match = candidates.first?.0
         selectedBookingUID = match?.uid ?? ""
         matchBanner = match == nil ? "No one is 15–30m late. Tap an appointment to select it." : "Tap an appointment to select it."
+    }
+
+    private func loadStock() async {
+        let result = await callWorker(path: "/admin/inventory", method: "GET", body: nil)
+        // A list from before a change that's still saving would put the old count back.
+        guard stockSaving == 0 else { return }
+        if result.status == 200, let reply = try? JSONDecoder().decode(StockReply.self, from: Data(result.body.utf8)) {
+            stock = reply.items
+            stockFailed = false
+            stockUnsure = false
+        } else if !Task.isCancelled {
+            stockFailed = true
+        }
+    }
+
+    // Saves one inventory change. Returns what went wrong, or nil when it saved.
+    private func changeStock(_ id: String, _ body: [String: Any]) async -> String? {
+        struct Reply: Decodable { let item: StockItem }
+        // The count changes on screen right away, so quick taps feel right.
+        if let add = body["add"] as? Int, let index = stock?.firstIndex(where: { $0.id == id }) {
+            stock?[index].count = max(0, (stock?[index].count ?? 0) + add)
+        }
+        stockSaving += 1
+        // Answers to quick taps can come back out of order, so the last one isn't always the newest.
+        if stockSaving > 1 { stockUnsure = true }
+        var body = body
+        body["change"] = UUID().uuidString
+        var result = await callWorker(path: "/admin/inventory/\(id)", method: "POST", body: body, timeout: 20)
+        // Safe to send again: the server only counts each change once.
+        if result.status == 0 { result = await callWorker(path: "/admin/inventory/\(id)", method: "POST", body: body, timeout: 20) }
+        stockSaving -= 1
+        if result.status == 200, let saved = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) {
+            if let index = stock?.firstIndex(where: { $0.id == id }) {
+                // While more taps are saving, the count on screen is newer than this answer.
+                if stockSaving == 0 { stock?[index] = saved.item }
+            } else {
+                stock = (stock ?? []) + [saved.item]
+            }
+            if stockSaving == 0 && stockUnsure { await loadStock() }
+            return nil
+        }
+        stockUnsure = true
+        await loadStock()
+        if result.status == 0 {
+            // The real count is unknown, so don't show a guess as if it were saved.
+            if let add = body["add"] as? Int, stockFailed, let index = stock?.firstIndex(where: { $0.id == id }) {
+                stock?[index].count = max(0, (stock?[index].count ?? 0) - add)
+            }
+            return "There was no answer, so this may not have saved. Check your connection, then pull down to see the real count."
+        }
+        return problemText(result.body)
+    }
+
+    private func deleteStock(_ id: String) async -> String? {
+        let result = await callWorker(path: "/admin/inventory/\(id)", method: "DELETE", body: nil)
+        guard result.status == 200 else {
+            return result.status == 0 ? "It wasn't deleted. Check your connection and try again." : problemText(result.body)
+        }
+        stock?.removeAll { $0.id == id }
+        return nil
     }
 
     private func loadWaitlist() async {
@@ -877,6 +951,7 @@ struct ContentView: View {
             pending: true
         ), at: 0)
         receiptChanges += 1
+        stockFrom = receiptCategory == "overhead" ? nil : receiptVendor.trimmingCharacters(in: .whitespaces)
 
         receiptVendor = ""
         receiptTotal = ""
@@ -3946,7 +4021,15 @@ private struct ReceiptsTab: View {
     let onDeleteLog: (ReceiptLogEntry) -> Void
     let loadPhoto: @MainActor (ReceiptLogEntry) async -> UIImage?
     let refresh: @MainActor () async -> Void
+    @Binding var showInventory: Bool
+    @Binding var stockFrom: String?
+    let stock: [StockItem]?
+    let stockFailed: Bool
+    let loadStock: @MainActor () async -> Void
+    let changeStock: @MainActor (String, [String: Any]) async -> String?
+    let deleteStock: @MainActor (String) async -> String?
 
+    @State private var restocking: Restock?
     @FocusState private var focusedField: ReceiptField?
     @State private var editingEntry: ReceiptLogEntry?
     @State private var photoEntry: ReceiptLogEntry?
@@ -3987,10 +4070,63 @@ private struct ReceiptsTab: View {
         .tint(.brandPink)
     }
 
+    private var switcher: some View {
+        Picker("Show", selection: $showInventory) {
+            Text("Receipts").tag(false)
+            Text("Inventory").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+    }
+
     var body: some View {
         NavigationStack {
+            Group {
+                if showInventory {
+                    InventoryList(
+                        switcher: switcher, stock: stock, failed: stockFailed, load: loadStock, change: changeStock, delete: deleteStock
+                    )
+                } else {
+                    receiptScreen
+                }
+            }
+            .background(Color.brandBg.ignoresSafeArea())
+            .navigationTitle("Supplies")
+            .fullScreenCover(isPresented: $showCamera) {
+                CameraPickerView(image: $capturedPhoto).ignoresSafeArea()
+            }
+            .sheet(item: $restocking) { restock in
+                RestockSheet(store: restock.store, stock: stock, failed: stockFailed, load: loadStock, change: changeStock) {
+                    stockFrom = nil
+                }
+            }
+        }
+    }
+
+    private var receiptScreen: some View {
             ScrollView {
+                switcher
                 Columns {
+                    if let store = stockFrom {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Add these to inventory?").font(.headline).foregroundStyle(.brandText)
+                            Text(store.isEmpty ? "From the receipt you just logged." : "From your \(store) receipt.")
+                                .font(.subheadline)
+                                .foregroundStyle(.brandMuted)
+                            HStack {
+                                Button("Add items") { restocking = Restock(store: store) }
+                                Button("Not now") { stockFrom = nil }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.brandPink)
+                        }
+                        .padding()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
+                        .overlay(RoundedRectangle(cornerRadius: 26).stroke(Color.brandPink, lineWidth: 1))
+                    }
+
                     if loaded && !logs.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             if failed {
@@ -4203,16 +4339,11 @@ private struct ReceiptsTab: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .onTapGesture {
                 focusedField = nil
             }
-            .navigationTitle("Receipts")
             .refreshable { await Task { await refresh() }.value }
-            .fullScreenCover(isPresented: $showCamera) {
-                CameraPickerView(image: $capturedPhoto).ignoresSafeArea()
-            }
             .sheet(item: $photoEntry) { entry in
                 ReceiptPhotoSheet(entry: entry, loadPhoto: loadPhoto)
             }
@@ -4221,7 +4352,470 @@ private struct ReceiptsTab: View {
                     onUpdateLog(updated)
                 }
             }
+    }
+}
+
+// MARK: - Inventory
+
+private struct StockReply: Decodable {
+    let items: [StockItem]
+}
+
+// Opens the sheet that adds what's on a receipt
+private struct Restock: Identifiable {
+    let id = UUID()
+    let store: String
+}
+
+private struct StockItem: Decodable, Identifiable, Hashable {
+    static let types = ["Lashes", "Brows", "Waxing", "Facials", "Cleaning and disposables", "Other"]
+
+    let id: String
+    var name: String
+    var type: String
+    var count: Int
+    var low: Int? // warns at this many or fewer
+    var store: String?
+    var priceCents: Int?
+    var expires: String? // days, like 2027-03-01
+    var opened: String?
+    var goodWeeks: Int? // how long it lasts once it's open
+
+    var isLow: Bool { low.map { count <= $0 } ?? false }
+
+    // The day it goes bad: what's printed on it, or how long it lasts once opened, whichever is first.
+    var useBy: Date? {
+        let printed = expires.map(TimeOff.date)
+        let once = opened.map(TimeOff.date).flatMap { day in
+            goodWeeks.flatMap { Calendar.current.date(byAdding: .weekOfYear, value: $0, to: day) }
         }
+        return [printed, once].compactMap { $0 }.min()
+    }
+
+    var daysLeft: Int? {
+        useBy.flatMap { Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: Date()), to: $0).day }
+    }
+
+    // Two weeks of warning. Nothing to throw out when there are none left.
+    var goingBad: Bool { count > 0 && (daysLeft.map { $0 <= 14 } ?? false) }
+
+    var dateWarning: String {
+        guard let daysLeft, let useBy else { return "" }
+        let day = useBy.formatted(date: .abbreviated, time: .omitted)
+        return daysLeft < 0 ? "Past its date (\(day)). Time to throw it out."
+            : daysLeft == 0 ? "Goes bad today." : "Goes bad in \(daysLeft) day\(daysLeft == 1 ? "" : "s") (\(day))."
+    }
+
+    var lastBought: String {
+        [store.flatMap { $0.isEmpty ? nil : $0 }, priceCents.map { "\(money($0)) each" }].compactMap { $0 }.joined(separator: ", ")
+    }
+}
+
+private struct InventoryList<Switcher: View>: View {
+    let switcher: Switcher
+    let stock: [StockItem]?
+    let failed: Bool
+    let load: @MainActor () async -> Void
+    let change: @MainActor (String, [String: Any]) async -> String?
+    let delete: @MainActor (String) async -> String?
+
+    @State private var editing: StockItem?
+    @State private var adding = false
+    @State private var problem = ""
+
+    private var items: [StockItem] {
+        (stock ?? []).sorted {
+            $0.isLow != $1.isLow ? $0.isLow : $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private var shopping: [StockItem] { items.filter(\.isLow) }
+
+    // Known types in order, then any others
+    private var types: [String] {
+        let used = Set(items.map(\.type))
+        return StockItem.types.filter(used.contains) + used.subtracting(StockItem.types).sorted()
+    }
+
+    private var shoppingText: String {
+        "Shopping list\n" + shopping.map { "- \($0.name) (\($0.count) left)" + ($0.lastBought.isEmpty ? "" : ": \($0.lastBought)") }.joined(separator: "\n")
+    }
+
+    private func save(_ item: StockItem, _ body: [String: Any]) {
+        Task { if let message = await change(item.id, body) { problem = message } }
+    }
+
+    private func card(_ content: some View) -> some View {
+        content
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.brandBorder, lineWidth: 1))
+    }
+
+    private func row(_ item: StockItem) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Button { editing = item } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.name).font(.body.weight(.semibold)).foregroundStyle(.brandText).multilineTextAlignment(.leading)
+                        Text("Edit").font(.caption).foregroundStyle(.brandPink)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Edit \(item.name)")
+                countButton("minus", "Use one \(item.name)") { save(item, ["add": -1]) }
+                    .disabled(item.count == 0)
+                Text("\(item.count)")
+                    .font(.title3.bold().monospacedDigit())
+                    .foregroundStyle(item.isLow ? .brandPink : .brandText)
+                    .frame(minWidth: 32)
+                    .accessibilityLabel("\(item.count) left")
+                countButton("plus", "Add one \(item.name)") { save(item, ["add": 1]) }
+            }
+            if item.isLow {
+                Text(item.count == 0 ? "All out" : "Running low").font(.caption).foregroundStyle(.brandPink)
+            }
+            if item.goingBad {
+                Text(item.dateWarning).font(.caption).foregroundStyle(.brandPink)
+            } else if item.count > 0, let day = item.useBy {
+                Text("Use by \(day.formatted(date: .abbreviated, time: .omitted))").font(.caption).foregroundStyle(.brandMuted)
+            }
+            if item.goodWeeks != nil && item.count > 0 {
+                Button("Opened a new one today") { save(item, ["set": ["opened": isoDay(Date())]]) }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                    .tint(.brandPink)
+                    .disabled(item.opened == isoDay(Date()))
+            }
+        }
+    }
+
+    private func countButton(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).frame(width: 30, height: 30)
+        }
+        .buttonStyle(.bordered)
+        .tint(.brandPink)
+        .accessibilityLabel(label)
+    }
+
+    var body: some View {
+        ScrollView {
+            switcher
+            Columns {
+                Button { adding = true } label: {
+                    Label("Add an item", systemImage: "plus")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .foregroundStyle(.brandBg)
+                }
+                .brandProminentButton()
+                .tint(.brandPink)
+
+                if stock == nil || failed {
+                    Text(stock == nil
+                        ? failed ? "Your inventory didn't load. Check your connection, then pull down to try again." : "Loading your inventory..."
+                        : "Couldn't refresh, so these counts may be out of date.")
+                        .font(.subheadline)
+                        .foregroundStyle(failed ? .brandPink : .brandMuted)
+                }
+                if !shopping.isEmpty {
+                    card(VStack(alignment: .leading, spacing: 10) {
+                        Text("Shopping list (\(shopping.count))").font(.headline).foregroundStyle(.brandText)
+                        ForEach(shopping) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(item.name): \(item.count) left").foregroundStyle(.brandText)
+                                if !item.lastBought.isEmpty {
+                                    Text("Last time: \(item.lastBought)").font(.caption).foregroundStyle(.brandMuted)
+                                }
+                            }
+                        }
+                        ShareLink("Share list", item: shoppingText)
+                    })
+                }
+                let bad = items.filter(\.goingBad).sorted { ($0.useBy ?? .distantFuture) < ($1.useBy ?? .distantFuture) }
+                if !bad.isEmpty {
+                    card(VStack(alignment: .leading, spacing: 10) {
+                        Text("Check the date").font(.headline).foregroundStyle(.brandText)
+                        ForEach(bad) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name).foregroundStyle(.brandText)
+                                Text(item.dateWarning).font(.caption).foregroundStyle(.brandPink)
+                            }
+                        }
+                    })
+                }
+            } right: {
+                if stock?.isEmpty == true {
+                    Text("Nothing here yet. Add what you keep in stock, like lash trays, glue, wax and gloves.")
+                        .foregroundStyle(.brandMuted)
+                }
+                ForEach(types, id: \.self) { type in
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(type).font(.headline).foregroundStyle(.brandPink)
+                        ForEach(items.filter { $0.type == type }) { card(row($0)) }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        // Its own task, because redrawing the list cancels the pull-to-refresh one.
+        .refreshable { await Task { await load() }.value }
+        .task { await load() }
+        .reloadOnReturn { await load() }
+        .sheet(item: $editing) { item in
+            NavigationStack { StockEditor(item: item, store: "", change: change, delete: delete) }.tint(.brandPink)
+        }
+        .sheet(isPresented: $adding) {
+            NavigationStack { StockEditor(item: nil, store: "", change: change, delete: nil) }.tint(.brandPink)
+        }
+        .alert("Inventory", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
+            Button("OK") {}
+        } message: {
+            Text(problem)
+        }
+    }
+}
+
+private struct StockEditor: View {
+    let item: StockItem?
+    let change: @MainActor (String, [String: Any]) async -> String?
+    let delete: (@MainActor (String) async -> String?)?
+
+    @Environment(\.dismiss) private var dismiss
+    // One id for a new item, so trying to save again never makes a second one.
+    @State private var newID = UUID().uuidString.lowercased()
+    @State private var name: String
+    @State private var type: String
+    @State private var count: Int
+    @State private var warns: Bool
+    @State private var low: Int
+    @State private var store: String
+    @State private var price: String
+    @State private var hasExpires: Bool
+    @State private var expires: Date
+    @State private var hasOpened: Bool
+    @State private var opened: Date
+    @State private var goodWeeks: Int
+    @State private var saving = false
+    @State private var asking = false
+    @State private var problem = ""
+
+    init(
+        item: StockItem?, store: String,
+        change: @escaping @MainActor (String, [String: Any]) async -> String?,
+        delete: (@MainActor (String) async -> String?)?
+    ) {
+        self.item = item
+        self.change = change
+        self.delete = delete
+        _name = State(initialValue: item?.name ?? "")
+        _type = State(initialValue: item?.type ?? StockItem.types[0])
+        _count = State(initialValue: item?.count ?? 1)
+        _warns = State(initialValue: item.map { $0.low != nil } ?? true)
+        _low = State(initialValue: item?.low ?? 1)
+        _store = State(initialValue: item?.store ?? store)
+        _price = State(initialValue: item?.priceCents.map { String(format: "%.2f", Double($0) / 100) } ?? "")
+        _hasExpires = State(initialValue: item?.expires != nil)
+        _expires = State(initialValue: item?.expires.map(TimeOff.date) ?? Date())
+        _hasOpened = State(initialValue: item?.goodWeeks != nil)
+        _opened = State(initialValue: item?.opened.map(TimeOff.date) ?? Date())
+        _goodWeeks = State(initialValue: item?.goodWeeks ?? 4)
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Name", text: $name)
+                Picker("Type", selection: $type) {
+                    ForEach(StockItem.types + (StockItem.types.contains(type) ? [] : [type]), id: \.self) { Text($0) }
+                }
+                Stepper("How many: \(count)", value: $count, in: 0...9999)
+            }
+            Section {
+                Toggle("Tell me when it's low", isOn: $warns)
+                if warns { Stepper("Low at \(low) or fewer", value: $low, in: 0...9999) }
+            } footer: {
+                Text("Low items go on your shopping list.")
+            }
+            Section("Last time you bought it") {
+                TextField("Store", text: $store)
+                TextField("Price for one", text: $price).keyboardType(.decimalPad)
+                if unreadable(price) { Text("Enter the price as a number, like 12.50.").foregroundStyle(.brandPink) }
+            }
+            Section {
+                Toggle("Has an expiration date", isOn: $hasExpires)
+                if hasExpires { DatePicker("Expires", selection: $expires, displayedComponents: .date) }
+                Toggle("Goes bad after it's opened", isOn: $hasOpened)
+                if hasOpened {
+                    DatePicker("Opened", selection: $opened, in: ...Date(), displayedComponents: .date)
+                    Stepper("Good for \(goodWeeks) week\(goodWeeks == 1 ? "" : "s")", value: $goodWeeks, in: 1...520)
+                }
+            } footer: {
+                Text("Check the label for how long it lasts. You'll get a warning here 2 weeks before.")
+            }
+            if item != nil && delete != nil {
+                Button("Delete item", role: .destructive) { asking = true }
+            }
+        }
+        .navigationTitle(item == nil ? "New item" : "Edit item")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") { Task { await save() } }
+                    .disabled(saving || unreadable(price) || name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .confirmationDialog("Delete \(item?.name ?? "this")? This can't be undone.", isPresented: $asking, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) { Task { await remove() } }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Not saved", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
+            Button("OK") {}
+        } message: {
+            Text(problem)
+        }
+    }
+
+    private func save() async {
+        saving = true
+        defer { saving = false }
+        let empty = NSNull()
+        var set: [String: Any] = [
+            "name": String(name.trimmingCharacters(in: .whitespaces).prefix(80)),
+            "type": type,
+            "low": warns ? low as Any : empty,
+            "store": String(store.trimmingCharacters(in: .whitespaces).prefix(80)),
+            "priceCents": dollars(price).map { Int(($0 * 100).rounded()) as Any } ?? empty,
+            "expires": hasExpires ? isoDay(expires) as Any : empty,
+            "opened": hasOpened ? isoDay(opened) as Any : empty,
+            "goodWeeks": hasOpened ? goodWeeks as Any : empty
+        ]
+        // Only sent if you changed it, so it can't undo a count from your other device.
+        if item?.count != count { set["count"] = count }
+        if let message = await change(item?.id ?? newID, ["set": set, "create": item == nil]) {
+            problem = message
+        } else {
+            dismiss()
+        }
+    }
+
+    private func remove() async {
+        guard let item, let delete else { return }
+        if let message = await delete(item.id) {
+            // Lets the question close first, or this message wouldn't show.
+            try? await Task.sleep(for: .seconds(0.4))
+            problem = message
+        } else {
+            dismiss()
+        }
+    }
+}
+
+// Adds what's on a receipt: pick how many of each, and what one cost.
+private struct RestockSheet: View {
+    let store: String
+    let stock: [StockItem]?
+    let failed: Bool
+    let load: @MainActor () async -> Void
+    let change: @MainActor (String, [String: Any]) async -> String?
+    let onDone: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var adding: [String: Int] = [:]
+    @State private var prices: [String: String] = [:]
+    @State private var saving = false
+    @State private var problem = ""
+
+    private var chosen: [StockItem] { (stock ?? []).filter { adding[$0.id, default: 0] > 0 } }
+
+    private func price(_ item: StockItem) -> Binding<String> {
+        Binding(get: { prices[item.id] ?? "" }, set: { prices[item.id] = $0 })
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    NavigationLink("New item") { StockEditor(item: nil, store: store, change: change, delete: nil) }
+                } footer: {
+                    Text("For something that isn't in your inventory yet.")
+                }
+                Section("How many did you buy?") {
+                    if stock == nil {
+                        Text(failed ? "Your inventory didn't load. Close this and try again." : "Loading your inventory...")
+                            .foregroundStyle(failed ? .brandPink : .brandMuted)
+                    } else if stock?.isEmpty == true {
+                        Text("Your inventory is empty. Tap New item to start.").foregroundStyle(.brandMuted)
+                    }
+                    ForEach((stock ?? []).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) { item in
+                        VStack(alignment: .leading) {
+                            Stepper(
+                                "\(item.name): \(adding[item.id, default: 0])",
+                                value: Binding(get: { adding[item.id, default: 0] }, set: { adding[item.id] = $0 }),
+                                in: 0...999
+                            )
+                            if adding[item.id, default: 0] > 0 {
+                                TextField(
+                                    item.priceCents.map { "Price for one (last time \(money($0)))" } ?? "Price for one (optional)",
+                                    text: price(item)
+                                )
+                                .keyboardType(.decimalPad)
+                                if unreadable(prices[item.id] ?? "") {
+                                    Text("Enter the price as a number, like 12.50.").font(.caption).foregroundStyle(.brandPink)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Add to inventory")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(chosen.isEmpty ? "Done" : "Cancel") {
+                        if chosen.isEmpty { onDone() }
+                        dismiss()
+                    }
+                    .disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { Task { await save() } }
+                        .disabled(saving || chosen.isEmpty || chosen.contains { unreadable(prices[$0.id] ?? "") })
+                }
+            }
+            .alert("Not everything saved", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
+                Button("OK") {}
+            } message: {
+                Text(problem)
+            }
+            .task { await load() }
+        }
+        .tint(.brandPink)
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func save() async {
+        saving = true
+        defer { saving = false }
+        for item in chosen {
+            var set: [String: Any] = [:]
+            if !store.isEmpty { set["store"] = String(store.prefix(80)) }
+            if let cost = dollars(prices[item.id] ?? "") { set["priceCents"] = Int((cost * 100).rounded()) }
+            if let message = await change(item.id, ["add": adding[item.id, default: 0], "set": set]) {
+                problem = "\(item.name): \(message) Check its count before you try again."
+                return
+            }
+            // Saved ones go back to zero, so trying again can't add them twice.
+            adding[item.id] = 0
+            prices[item.id] = nil
+        }
+        onDone()
+        dismiss()
     }
 }
 
