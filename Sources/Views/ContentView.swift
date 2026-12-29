@@ -408,16 +408,12 @@ struct ContentView: View {
     // Goes up with every local change, so an older list from the server is never used over it.
     @State private var receiptChanges = 0
 
-    // Ops / website index.html uploader state
-    @State private var isUploadingIndex = false
-
     private var settingsScreen: some View {
         OpsTab(
                 api: { path, method, body in await callWorker(path: path, method: method, body: body) },
                 workerBaseURL: $workerBaseURL,
                 tokenInput: $tokenInput,
                 statusMessage: statusMessage,
-                isUploadingIndex: isUploadingIndex,
                 onSaveToken: {
                     let token = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !token.isEmpty else { return }
@@ -433,9 +429,6 @@ struct ContentView: View {
                         await syncReceipts()
                         await restoreReceipts()
                     }
-                },
-                onUploadIndexHTML: { fileURL in
-                    Task { await uploadIndexHTML(from: fileURL) }
                 }
             )
     }
@@ -1103,35 +1096,6 @@ struct ContentView: View {
         receiptLogs[index].pending = true
         receiptChanges += 1
         await sendNow(entry.id, "This receipt isn't deleted yet", ifClosed: "it may come back")
-    }
-
-    private func uploadIndexHTML(from fileURL: URL) async {
-        dismissKeyboard()
-        isUploadingIndex = true
-        defer { isUploadingIndex = false }
-
-        let didAccess = fileURL.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess { fileURL.stopAccessingSecurityScopedResource() }
-        }
-
-        do {
-            let data = try Data(contentsOf: fileURL)
-            let base64 = data.base64EncodedString()
-            let result = await callWorker(
-                path: "/admin/website/index",
-                method: "POST",
-                body: [
-                    "path": "index.html",
-                    "branch": "main",
-                    "contentBase64": base64,
-                    "message": "Update index.html via iOS app"
-                ]
-            )
-            if (200...299).contains(result.status) { statusMessage = "Website file uploaded" }
-        } catch {
-            statusMessage = "Failed to read file: \(error.localizedDescription)"
-        }
     }
 
     private func runOCR(on image: UIImage) async {
@@ -3726,22 +3690,30 @@ private struct ScheduleSection: View {
             }
             .buttonStyle(.plain)
 
-            Menu {
-                if item.pending != true {
-                    Button("Text address") { Task { await textAddress(item) } }
+            // Checked every minute, so the dots go away on their own when the appointment starts.
+            TimelineView(.everyMinute) { _ in
+                let started = item.startTime <= Date()
+                let noShow = item.absent == true && item.email != nil
+                if !started || noShow {
+                    Menu {
+                        if !started {
+                            if item.pending == true {
+                                Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
+                            } else {
+                                Button("Text address") { Task { await textAddress(item) } }
+                            }
+                            Button("Reschedule") { moving = item }
+                        }
+                        if noShow {
+                            Button("Undo no-show") { onAction(path(item, "absent"), ["email": item.email ?? "", "absent": false]) }
+                        }
+                        if !started { Button("Cancel booking", role: .destructive) { cancelling = item } }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").font(.title3)
+                            .padding()
+                            .contentShape(Rectangle())
+                    }
                 }
-                if item.pending == true {
-                    Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
-                }
-                Button("Reschedule") { moving = item }
-                if item.absent == true && item.email != nil {
-                    Button("Undo no-show") { onAction(path(item, "absent"), ["email": item.email ?? "", "absent": false]) }
-                }
-                Button("Cancel booking", role: .destructive) { cancelling = item }
-            } label: {
-                Image(systemName: "ellipsis.circle").font(.title3)
-                    .padding()
-                    .contentShape(Rectangle())
             }
         }
         .background(selectedUID == item.uid ? Color.brandSurfaceElevated : Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
@@ -5524,11 +5496,8 @@ private struct OpsTab: View {
     @Binding var workerBaseURL: String
     @Binding var tokenInput: String
     let statusMessage: String
-    let isUploadingIndex: Bool
     let onSaveToken: () -> Void
-    let onUploadIndexHTML: (URL) -> Void
 
-    @State private var showFileImporter = false
     @State private var confirmQuestions = false
     @State private var addingQuestions = false
     @State private var questionsResult = ""
@@ -5688,41 +5657,9 @@ private struct OpsTab: View {
                         if !tokenNote.isEmpty {
                             Text(tokenNote).font(.footnote).foregroundStyle(.brandMuted)
                         }
-                    }
-                    .padding()
-                    .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 26)
-                            .stroke(Color.brandBorder, lineWidth: 1)
-                    )
 
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Website Update")
-                            .font(.headline)
-                            .foregroundStyle(.brandText)
-                        Text("Pick an updated index.html from Files or iCloud Drive to push directly to your website repo.")
-                            .font(.subheadline)
-                            .foregroundStyle(.brandMuted)
-
-                        Button {
-                            showFileImporter = true
-                        } label: {
-                            HStack {
-                                if isUploadingIndex { ProgressView().tint(.brandBg) }
-                                Label("Upload index.html to Website Repo", systemImage: "doc.badge.arrow.up")
-                                    .fontWeight(.semibold)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .foregroundStyle(.brandBg)
-                        }
-                        .brandProminentButton()
-                        .tint(.brandPink)
-                        .disabled(isUploadingIndex)
-
-                        Text(statusMessage)
-                            .font(.footnote)
-                            .foregroundStyle(.brandMuted)
+                        // Other screens point here when something goes wrong.
+                        Text("Last message: \(statusMessage)").font(.footnote).foregroundStyle(.brandMuted)
                     }
                     .padding()
                     .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 26))
@@ -5742,14 +5679,6 @@ private struct OpsTab: View {
             .background(Color.brandBg.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Settings")
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.html]
-            ) { result in
-                if case .success(let url) = result {
-                    onUploadIndexHTML(url)
-                }
-            }
         }
     }
 }
