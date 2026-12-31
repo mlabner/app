@@ -1487,7 +1487,7 @@ private struct ConsentText: View {
                     Text(form.title).font(.title2.bold())
                     Text("What can happen").font(.headline)
                     bullets(form.risks)
-                    Text("Tell Miquel before we start if you have").font(.headline)
+                    Text("Tell Kel before we start if you have").font(.headline)
                     bullets(form.tellMe)
                 }
             }
@@ -1581,7 +1581,7 @@ private struct ConsentSigningView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     ConsentText(forms: chosen, agreement: content.agreement)
-                    Text("May Miquel take before-and-after photos? It's fine to say no.").font(.headline)
+                    Text("May Kel take before-and-after photos? It's fine to say no.").font(.headline)
                     Picker("Photos", selection: $photos) {
                         Text("Yes").tag(Bool?.some(true))
                         Text("No").tag(Bool?.some(false))
@@ -2236,7 +2236,7 @@ private enum ClientFilePDF {
             }
 
             write("Your client file", .boldSystemFont(ofSize: 24), after: 2)
-            write("Esthetics By Miquel. Made \(Date().formatted(date: .long, time: .omitted)).", body, color: .darkGray)
+            write("Esthetics By Kel. Made \(Date().formatted(date: .long, time: .omitted)).", body, color: .darkGray)
 
             heading("Contact")
             fact("Name", client.name)
@@ -2278,7 +2278,7 @@ private enum ClientFilePDF {
                     write("What can happen", bold, after: 3)
                     for risk in part.risks { write(risk, body, after: 3, bullet: true) }
                     y += 8
-                    write("What to tell Miquel first", bold, after: 3)
+                    write("What to tell Kel first", bold, after: 3)
                     for item in part.tellMe { write(item, body, after: 3, bullet: true) }
                     y += 8
                     write("Agreement", bold, after: 3)
@@ -2405,7 +2405,7 @@ private struct ClientFileEmail: UIViewControllerRepresentable {
         let mail = MFMailComposeViewController()
         mail.mailComposeDelegate = context.coordinator
         mail.setToRecipients([file.email])
-        mail.setSubject("Your client file from Esthetics By Miquel")
+        mail.setSubject("Your client file from Esthetics By Kel")
         let first = file.name.split(separator: " ").first.map(String.init) ?? file.name
         mail.setMessageBody("""
         Hi \(first),
@@ -2414,8 +2414,7 @@ private struct ClientFileEmail: UIViewControllerRepresentable {
 
         If anything looks wrong, or you'd like me to delete it, just let me know.
 
-        Miquel
-        Esthetics By Miquel
+        Esthetics By Kel
         """, isHTML: false)
         mail.addAttachmentData(file.data, mimeType: "application/pdf", fileName: file.fileName)
         return mail
@@ -3479,7 +3478,7 @@ private struct WaitlistSection: View {
         let short = await api("/admin/waitlist/\(person.id)/link", "POST", ["time": sent])
         // Your website writes the text. If it doesn't answer, this one has a longer link to the same place.
         let message = (try? JSONDecoder().decode(Reply.self, from: Data(short.body.utf8)))?.message
-            ?? "Hi \(first)! It's Esthetics By Miquel. A spot opened \(tacomaTime(time)) for your \(person.services.formatted(.list(type: .and))). It's first come, first served. Don't need a spot anymore? Just let me know. Want it? Book here: \(person.link)&t=\(Int(time.timeIntervalSince1970))"
+            ?? "Hi \(first)! It's Esthetics By Kel. A spot opened \(tacomaTime(time)) for your \(person.services.formatted(.list(type: .and))). It's first come, first served. Don't need a spot anymore? Just let me know. Want it? Book here: \(person.link)&t=\(Int(time.timeIntervalSince1970))"
         guard await openMessages(phone: person.phone, message: message) else {
             problem = "Couldn't open Messages."
             return
