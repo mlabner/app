@@ -1487,7 +1487,7 @@ private struct ConsentText: View {
                     Text(form.title).font(.title2.bold())
                     Text("What can happen").font(.headline)
                     bullets(form.risks)
-                    Text("Tell Miquel before we start if you have").font(.headline)
+                    Text("Tell Kel before we start if you have").font(.headline)
                     bullets(form.tellMe)
                 }
             }
@@ -1581,7 +1581,7 @@ private struct ConsentSigningView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     ConsentText(forms: chosen, agreement: content.agreement)
-                    Text("May Miquel take before-and-after photos? It's fine to say no.").font(.headline)
+                    Text("May Kel take before-and-after photos? It's fine to say no.").font(.headline)
                     Picker("Photos", selection: $photos) {
                         Text("Yes").tag(Bool?.some(true))
                         Text("No").tag(Bool?.some(false))
@@ -2278,7 +2278,7 @@ private enum ClientFilePDF {
                     write("What can happen", bold, after: 3)
                     for risk in part.risks { write(risk, body, after: 3, bullet: true) }
                     y += 8
-                    write("What to tell Miquel first", bold, after: 3)
+                    write("What to tell Kel first", bold, after: 3)
                     for item in part.tellMe { write(item, body, after: 3, bullet: true) }
                     y += 8
                     write("Agreement", bold, after: 3)
@@ -2414,7 +2414,6 @@ private struct ClientFileEmail: UIViewControllerRepresentable {
 
         If anything looks wrong, or you'd like me to delete it, just let me know.
 
-        Miquel
         Esthetics By Kel
         """, isHTML: false)
         mail.addAttachmentData(file.data, mimeType: "application/pdf", fileName: file.fileName)
