@@ -40,7 +40,6 @@ struct BookingItem: Identifiable, Decodable {
     let email: String?
     let absent: Bool?
     let pending: Bool? // waiting for the client to save a card
-    let eventTypeId: Int?
     let canceledAt: Date? // only for late cancellations
     let feeCharged: Bool?
     let cancelReason: String?
@@ -49,14 +48,13 @@ struct BookingItem: Identifiable, Decodable {
     var services: String { service ?? title }
 
     enum CodingKeys: String, CodingKey {
-        case uid, title, service, clientName, startTime, priceCents, email, absent, pending, eventTypeId
+        case uid, title, service, clientName, startTime, priceCents, email, absent, pending
         case canceledAt, feeCharged, cancelReason
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         uid = try c.decode(String.self, forKey: .uid)
-        eventTypeId = try c.decodeIfPresent(Int.self, forKey: .eventTypeId)
         pending = try c.decodeIfPresent(Bool.self, forKey: .pending)
         email = try c.decodeIfPresent(String.self, forKey: .email)
         absent = try c.decodeIfPresent(Bool.self, forKey: .absent)
@@ -806,7 +804,7 @@ struct ContentView: View {
         // Quiet, so the booking you picked stays picked.
         await loadBookings(quiet: true)
         let worked = (200...299).contains(result.status)
-        // Cal.com's list can take a moment to catch up after a move or a cancel.
+        // Gives the schedule a moment after a move or a cancel.
         if worked, let before, path.hasSuffix("/reschedule") || path.hasSuffix("/cancel") {
             for _ in 0..<4 where bookings.contains(where: { $0.uid == before.uid && $0.startTime == before.startTime }) {
                 try? await Task.sleep(for: .seconds(2))
@@ -824,11 +822,10 @@ struct ContentView: View {
     }
 
     private func openSlots(for item: BookingItem, on day: Date) async -> [Date]? {
-        guard let eventTypeId = item.eventTypeId else { return nil }
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
-        let path = "/admin/slots?eventTypeId=\(eventTypeId)&uid=\(item.uid)&date=\(f.string(from: day))&timeZone=\(TimeZone.current.identifier)"
+        let path = "/admin/slots?uid=\(item.uid)&date=\(f.string(from: day))"
         let result = await callWorker(path: path, method: "GET", body: nil)
         guard result.status == 200,
               let json = try? JSONSerialization.jsonObject(with: Data(result.body.utf8)) as? [String: Any],
@@ -2259,8 +2256,8 @@ private enum ClientFilePDF {
 
             heading("Who handles your information")
             for line in [
-                "Cal.com (cal.com): your bookings and your answers to the booking questions.",
-                "Cloudflare (cloudflare.com): storage of this client file.",
+                "Cloudflare (cloudflare.com): storage of your bookings, your answers to the booking questions and this client file.",
+                "Resend (resend.com): the emails about your appointments.",
                 "Stripe (stripe.com): your name, email, the service booked and your saved card.",
                 "EpassCard (epasscard.com): your first name and visit count, only if you have a punch card."
             ] { write(line, body) }
@@ -2952,7 +2949,7 @@ private struct TodayTab: View {
 
 private struct SiteConfig: Decodable {
     struct Service: Decodable { let name: String; let price: Double? }
-    struct Added: Decodable { let category: String; let label: String; let price: Double; let calLink: String }
+    struct Added: Decodable { let category: String; let label: String; let price: Double; let slug: String?; let minutes: Int? }
     let services: [Service]
     let prices: [String: Double]
     let hidden: [String]
@@ -2972,7 +2969,7 @@ private struct WebsiteEditor: View {
     @State private var category = "lashes"
     @State private var name = ""
     @State private var price = ""
-    @State private var link = ""
+    @State private var minutes = 60
     @State private var result = ""
     @State private var publishCount = 0
 
@@ -3026,16 +3023,14 @@ private struct WebsiteEditor: View {
                     }
                     TextField("Service name", text: $name)
                     TextField("Price", text: $price).keyboardType(.decimalPad)
-                    TextField("Cal.com link (ebkel/...)", text: $link)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    Stepper("Takes \(lengthText(minutes))", value: $minutes, in: 5...480, step: 5)
                     Button("Add to list") {
-                        site?.added.append(.init(category: category, label: name, price: dollars(price) ?? 0, calLink: link))
+                        site?.added.append(.init(category: category, label: name, price: dollars(price) ?? 0, slug: nil, minutes: minutes))
                         name = ""
                         price = ""
-                        link = ""
+                        minutes = 60
                     }
-                    .disabled(name.isEmpty || dollars(price) == nil || link.isEmpty)
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || dollars(price) == nil)
                 }
                 HStack {
                     Button("Publish") {
@@ -3094,7 +3089,7 @@ private struct WebsiteEditor: View {
             "prices": changed,
             "hidden": Array(hidden),
             "closed": site.closed == true,
-            "added": site.added.map { ["category": $0.category, "label": $0.label, "price": $0.price, "calLink": $0.calLink] },
+            "added": site.added.map { ["category": $0.category, "label": $0.label, "price": $0.price, "minutes": $0.minutes ?? 60] as [String: Any] },
             "hours": site.hours,
             "announcement": site.announcement,
             "announcementTitle": site.announcementTitle ?? ""
@@ -3105,15 +3100,6 @@ private struct WebsiteEditor: View {
         guard reply.status == 200 else {
             // Stays up, so a failed publish is never missed.
             withAnimation { result = "Not published. Check Settings." }
-            return
-        }
-        struct Reply: Decodable {
-            struct Cal: Decodable { let failed: [String] }
-            let cal: Cal?
-        }
-        let cal = (try? JSONDecoder().decode(Reply.self, from: Data(reply.body.utf8)))?.cal
-        if let problem = cal?.failed.first {
-            withAnimation { result = "Website published, but a Cal.com price didn't update. \(problem)" }
             return
         }
         withAnimation { result = "Published" }
@@ -3594,7 +3580,7 @@ private struct ScheduleSection: View {
     @State private var moving: BookingItem?
     @State private var cancelling: BookingItem?
     @State private var showTimeOff = false
-    @State private var timeOff: [TimeOff] = []
+    @State private var timeOff: [BlockedTime] = []
     @State private var textProblem = ""
 
     private var visible: [BookingItem] {
@@ -3644,12 +3630,10 @@ private struct ScheduleSection: View {
         "/admin/bookings/\(item.uid)/\(action)"
     }
 
-    // Days off that fall in the day or week on screen.
-    private var visibleTimeOff: [TimeOff] {
-        let range = Calendar.current.dateInterval(of: showWeek ? .weekOfYear : .day, for: day)
-        let first = isoDay(range?.start ?? day)
-        let last = isoDay(range?.end.addingTimeInterval(-1) ?? day)
-        return timeOff.filter { $0.firstDay <= last && $0.lastDay >= first }
+    // Blocked time that falls in the day or week on screen.
+    private var visibleTimeOff: [BlockedTime] {
+        guard let range = Calendar.current.dateInterval(of: showWeek ? .weekOfYear : .day, for: day) else { return [] }
+        return timeOff.filter { $0.from < range.end && $0.until > range.start }
     }
 
     // Opens Messages with the text filled in, from your own number. You press send.
@@ -3664,7 +3648,7 @@ private struct ScheduleSection: View {
     }
 
     private func loadTimeOff() async {
-        if let entries = await TimeOff.load(api) { timeOff = entries }
+        if let entries = await BlockedTime.load(api) { timeOff = entries }
     }
 
     private func row(_ item: BookingItem) -> some View {
@@ -3729,11 +3713,11 @@ private struct ScheduleSection: View {
             }
             .pickerStyle(.segmented)
             DatePicker("Date", selection: $day, displayedComponents: .date)
-            Button("Days off") { showTimeOff = true }
+            Button("Block time or days off") { showTimeOff = true }
                 .brandGlassButton()
 
             ForEach(visibleTimeOff) { entry in
-                Label("Day off: \(entry.label)", systemImage: "moon.zzz").foregroundStyle(.brandPink)
+                Label("\(entry.title): \(entry.label)", systemImage: "moon.zzz").foregroundStyle(.brandPink)
             }
             if visible.isEmpty {
                 Text("Nothing booked.").foregroundStyle(.brandMuted)
@@ -3763,7 +3747,7 @@ private struct ScheduleSection: View {
             }
         }
         .sheet(isPresented: $showTimeOff, onDismiss: { Task { await loadTimeOff() } }) {
-            TimeOffSheet(bookings: bookings, api: api)
+            BlockedTimeSheet(api: api)
         }
     }
 }
@@ -3775,177 +3759,27 @@ private func isoDay(_ date: Date) -> String {
     return f.string(from: date)
 }
 
-private struct TimeOff: Decodable, Identifiable, Hashable {
-    let id: Int
-    let start: String
-    let end: String
-
-    // Cal.com stores whole days, so only the date part matters.
-    var firstDay: String { String(start.prefix(10)) }
-    var lastDay: String { String(end.prefix(10)) }
-
-    static func date(_ day: String) -> Date {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: day) ?? Date()
-    }
-
-    var label: String {
-        let style = Date.FormatStyle.dateTime.weekday().month().day()
-        let first = TimeOff.date(firstDay).formatted(style)
-        return firstDay == lastDay ? first : "\(first) to \(TimeOff.date(lastDay).formatted(style))"
-    }
-
-    // nil means it couldn't load, which is different from having no days off.
-    @MainActor
-    static func load(_ api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)) async -> [TimeOff]? {
-        struct Reply: Decodable { let entries: [TimeOff] }
-        let reply = await api("/admin/time-off", "GET", nil)
-        guard reply.status == 200 else { return nil }
-        return (try? JSONDecoder().decode(Reply.self, from: Data(reply.body.utf8)))?.entries
-    }
+// "2027-01-04" as a date
+private func dayDate(_ day: String) -> Date {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd"
+    return f.date(from: day) ?? Date()
 }
 
-private struct TimeOffSheet: View {
-    let bookings: [BookingItem]
-    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var entries: [TimeOff] = []
-    @State private var message = "Loading..."
-    @State private var failed = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    if entries.isEmpty { Text(message).foregroundStyle(.brandMuted) }
-                    ForEach(entries) { entry in
-                        NavigationLink(entry.label) {
-                            TimeOffEditor(entry: entry, bookings: bookings, api: api) { await load() }
-                        }
-                        .swipeActions(allowsFullSwipe: false) {
-                            Button("Unblock", role: .destructive) { Task { await remove(entry) } }
-                        }
-                    }
-                } header: {
-                    Text("Blocked days")
-                } footer: {
-                    if !entries.isEmpty { Text("Tap to change the dates, or swipe left to unblock.") }
-                }
-                NavigationLink("Block more days") {
-                    TimeOffEditor(entry: nil, bookings: bookings, api: api) { await load() }
-                }
-            }
-            .navigationTitle("Days off")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
-            }
-            .task { await load() }
-            .alert("Still blocked", isPresented: $failed) {
-                Button("OK") {}
-            } message: {
-                Text("That didn't go through. Check Settings for the reason.")
-            }
-        }
-        .tint(.brandPink)
-    }
-
-    private func load() async {
-        if let loaded = await TimeOff.load(api) {
-            entries = loaded
-            message = "No days blocked."
-        } else if !Task.isCancelled {
-            message = "Days off aren't loading. Details are in Settings."
-        }
-    }
-
-    private func remove(_ entry: TimeOff) async {
-        if await api("/admin/time-off/\(entry.id)", "DELETE", nil).status == 200 {
-            entries.removeAll { $0.id == entry.id }
-        } else {
-            failed = true
-        }
-    }
+// 95 becomes "1 hr 35 min"
+private func lengthText(_ minutes: Int) -> String {
+    let (hours, rest) = (minutes / 60, minutes % 60)
+    return [hours > 0 ? "\(hours) hr" : nil, rest > 0 ? "\(rest) min" : nil].compactMap { $0 }.joined(separator: " ")
 }
 
-private struct TimeOffEditor: View {
-    let entry: TimeOff?
-    let bookings: [BookingItem]
-    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
-    let onSaved: @MainActor () async -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var first = Date()
-    @State private var last = Date()
-    @State private var ready = false
-    @State private var saving = false
-    @State private var failed = false
-
-    private var booked: Int {
-        bookings.filter { (isoDay(first)...isoDay(max(first, last))).contains(isoDay($0.startTime)) }.count
-    }
-
-    var body: some View {
-        Form {
-            Section {
-                DatePicker("First day off", selection: $first, displayedComponents: .date)
-                DatePicker("Last day off", selection: $last, in: first..., displayedComponents: .date)
-            } footer: {
-                if booked > 0 {
-                    Text("You have \(booked) booking\(booked == 1 ? "" : "s") on these days. Blocking doesn't cancel \(booked == 1 ? "it" : "them").")
-                }
-            }
-        }
-        .navigationTitle(entry == nil ? "Block days" : "Change days off")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Save") { Task { await save() } }.disabled(saving)
-            }
-        }
-        .onAppear {
-            guard !ready else { return }
-            ready = true
-            if let entry {
-                first = TimeOff.date(entry.firstDay)
-                last = TimeOff.date(entry.lastDay)
-            }
-        }
-        .onChange(of: first) { _, day in if last < day { last = day } }
-        .alert("Not saved", isPresented: $failed) {
-            Button("OK") {}
-        } message: {
-            Text("Check Settings for the reason.")
-        }
-    }
-
-    private func save() async {
-        saving = true
-        defer { saving = false }
-        let body = [
-            "start": isoDay(first) + "T00:00:00.000Z",
-            "end": isoDay(max(first, last)) + "T23:59:59.999Z"
-        ]
-        let path = entry.map { "/admin/time-off/\($0.id)" } ?? "/admin/time-off"
-        if await api(path, entry == nil ? "POST" : "PATCH", body).status == 200 {
-            await onSaved()
-            dismiss()
-        } else {
-            failed = true
-        }
-    }
-}
-
-// MARK: - The website's own calendar
+// MARK: - The booking calendar
 
 private let tacoma = TimeZone(identifier: "America/Los_Angeles") ?? .current
 private let weekdays = [("Mon", "Monday"), ("Tue", "Tuesday"), ("Wed", "Wednesday"), ("Thu", "Thursday"),
                         ("Fri", "Friday"), ("Sat", "Saturday"), ("Sun", "Sunday")]
 
 private struct CalendarRules: Decodable, Equatable {
-    var open: Bool
     var hours: [String: [[String]]] // ["Mon": [["09:00", "12:00"], ["13:00", "17:00"]]]
     var gap: Int
     var notice: Int
@@ -3965,23 +3799,49 @@ private struct BlockedTime: Decodable, Identifiable {
         return f.date(from: text) ?? Date()
     }
 
+    var from: Date { BlockedTime.date(start) }
+    var until: Date { BlockedTime.date(end) }
+
+    // Midnight to midnight in Tacoma is a whole day off.
+    var wholeDays: Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = tacoma
+        return calendar.startOfDay(for: from) == from && calendar.startOfDay(for: until) == until
+    }
+
+    var title: String { note.isEmpty ? (wholeDays ? "Day off" : "Blocked") : note }
+
     var label: String {
         var day = Date.FormatStyle.dateTime.weekday().month().day()
         var time = Date.FormatStyle.dateTime.hour().minute()
         day.timeZone = tacoma
         time.timeZone = tacoma
-        let (from, to) = (BlockedTime.date(start), BlockedTime.date(end))
-        let same = from.formatted(day) == to.formatted(day)
-        return "\(from.formatted(day)), \(from.formatted(time)) to \(same ? "" : to.formatted(day) + ", ")\(to.formatted(time))"
+        let first = from.formatted(day)
+        let last = until.addingTimeInterval(-1).formatted(day)
+        if wholeDays { return first == last ? first : "\(first) to \(last)" }
+        return "\(first), \(from.formatted(time)) to \(first == last ? "" : last + ", ")\(until.formatted(time))"
+    }
+
+    // nil means it couldn't load, which is different from having nothing blocked.
+    @MainActor
+    static func load(_ api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)) async -> [BlockedTime]? {
+        struct Reply: Decodable { let blocks: [BlockedTime] }
+        let reply = await api("/admin/calendar/blocks", "GET", nil)
+        guard reply.status == 200 else { return nil }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(reply.body.utf8)))?.blocks
     }
 }
 
 private struct CalendarState: Decodable {
+    struct Service: Decodable, Identifiable {
+        let name: String
+        let slug: String
+        var minutes: Int
+        var id: String { slug }
+    }
     var settings: CalendarRules
-    var blocks: [BlockedTime]
-    let page: String
+    var services: [Service]
     let feed: String
-    let emails: Bool
 }
 
 // "13:30" as a time the picker can show, and back again
@@ -4009,23 +3869,11 @@ private struct CalendarSettings: View {
     @State private var state: CalendarState?
     @State private var problem = ""
     @State private var busy = false
-    @State private var confirmCopy = false
     @State private var confirmLink = false
 
     var body: some View {
         Form {
             if let state {
-                Section {
-                    Toggle("Take test bookings", isOn: Binding(
-                        get: { state.settings.open },
-                        set: { on in Task { await save(["open": on]) } }
-                    ))
-                    if let page = URL(string: state.page) {
-                        Button("Open the test page") { openURL(page) }
-                    }
-                } footer: {
-                    Text("Your real booking page still uses Cal.com. Test bookings show up in Bookings like real ones.")
-                }
                 Section {
                     ForEach(weekdays, id: \.0) { day in
                         NavigationLink {
@@ -4034,11 +3882,6 @@ private struct CalendarSettings: View {
                             LabeledContent(day.1, value: hoursText(state.settings.hours[day.0]))
                         }
                     }
-                    Button("Copy my hours from Cal.com") { confirmCopy = true }
-                        .confirmationDialog("Replace these hours with the ones in Cal.com?", isPresented: $confirmCopy, titleVisibility: .visible) {
-                            Button("Copy hours") { Task { await copyHours() } }
-                            Button("Cancel", role: .cancel) {}
-                        }
                 } header: {
                     Text("Hours")
                 }
@@ -4049,22 +3892,15 @@ private struct CalendarSettings: View {
                     rule("Start times every", "step", state.settings.step, [15, 30, 60]) { "\($0) min" }
                 }
                 Section {
-                    ForEach(state.blocks) { block in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(block.label)
-                            if !block.note.isEmpty { Text(block.note).font(.footnote).foregroundStyle(.brandMuted) }
-                        }
-                        .swipeActions(allowsFullSwipe: false) {
-                            Button("Unblock", role: .destructive) { Task { await unblock(block) } }
+                    NavigationLink("How long services take") {
+                        ServiceLengths(services: state.services) { slug, minutes in
+                            let wrong = await save(["lengths": [slug: minutes]])
+                            if wrong == nil, let at = self.state?.services.firstIndex(where: { $0.slug == slug }) { self.state?.services[at].minutes = minutes }
+                            return wrong
                         }
                     }
-                    NavigationLink("Block time") {
-                        BlockEditor(api: api) { await load() }
-                    }
-                } header: {
-                    Text("Blocked time")
                 } footer: {
-                    Text("For lunch, errands or anything personal. Days off you already set count here too.")
+                    Text("To block time or take days off, use the button in Bookings.")
                 }
                 Section {
                     Button("Show bookings in iPhone Calendar") {
@@ -4081,18 +3917,13 @@ private struct CalendarSettings: View {
                 } footer: {
                     Text("It updates by itself, but your iPhone can take a while to check for changes. This app is always up to date.")
                 }
-                if !state.emails {
-                    Section {
-                        Text("Emails to clients aren't connected yet, so test bookings don't send any.").foregroundStyle(.brandMuted)
-                    }
-                }
             }
             if !problem.isEmpty { Text(problem).foregroundStyle(.brandPink) }
             if state == nil && problem.isEmpty { Text("Loading...").foregroundStyle(.brandMuted) }
         }
         .disabled(busy)
         .tint(.brandPink)
-        .navigationTitle("New calendar")
+        .navigationTitle("Calendar")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await load() }
         .task { await load() }
@@ -4116,15 +3947,9 @@ private struct CalendarSettings: View {
 
     // nil means it saved. Otherwise it's what went wrong.
     @discardableResult private func save(_ change: [String: Any]) async -> String? {
-        await use("/admin/calendar", "PUT", change)
-    }
-
-    private func copyHours() async { await use("/admin/calendar/copy-hours", "POST", [:]) }
-
-    @discardableResult private func use(_ path: String, _ method: String, _ body: [String: Any]) async -> String? {
         busy = true
         defer { busy = false }
-        let result = await api(path, method, body)
+        let result = await api("/admin/calendar", "PUT", change)
         if result.status == 200, let rules = try? JSONDecoder().decode(CalendarRules.self, from: Data(result.body.utf8)) {
             state?.settings = rules
             problem = ""
@@ -4140,12 +3965,103 @@ private struct CalendarSettings: View {
         let result = await api("/admin/calendar/feed", "POST", [:])
         if result.status == 200 { await load() } else { problem = "The link didn't change. Try again." }
     }
+}
 
-    private func unblock(_ block: BlockedTime) async {
-        if await api("/admin/calendar/blocks/\(block.id)", "DELETE", nil).status == 200 {
-            state?.blocks.removeAll { $0.id == block.id }
+// How long each service blocks on the calendar. Waxing isn't here: its time comes from the areas picked.
+private struct ServiceLengths: View {
+    @State var services: [CalendarState.Service]
+    let save: @MainActor (String, Int) async -> String?
+    @State private var problem = ""
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach($services) { $service in
+                    Picker(service.name, selection: Binding(get: { service.minutes }, set: { picked in
+                        let before = service.minutes
+                        service.minutes = picked
+                        Task {
+                            problem = await save(service.slug, picked) ?? ""
+                            if !problem.isEmpty { service.minutes = before }
+                        }
+                    })) {
+                        ForEach(Set(Array(stride(from: 10, through: 240, by: 5)) + [service.minutes]).sorted(), id: \.self) {
+                            Text(lengthText($0)).tag($0)
+                        }
+                    }
+                }
+            } footer: {
+                Text("Changes only affect new bookings. Bottom Lashes add their time to any lash service. Waxing goes by the areas picked.")
+            }
+            if !problem.isEmpty { Text(problem).foregroundStyle(.brandPink) }
+        }
+        .tint(.brandPink)
+        .navigationTitle("Service lengths")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct BlockedTimeSheet: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var entries: [BlockedTime] = []
+    @State private var message = "Loading..."
+    @State private var failed = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if entries.isEmpty { Text(message).foregroundStyle(.brandMuted) }
+                    ForEach(entries) { entry in
+                        NavigationLink {
+                            BlockEditor(entry: entry, api: api) { await load() }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.label)
+                                if !entry.note.isEmpty { Text(entry.note).font(.footnote).foregroundStyle(.brandMuted) }
+                            }
+                        }
+                        .swipeActions(allowsFullSwipe: false) {
+                            Button("Unblock", role: .destructive) { Task { await remove(entry) } }
+                        }
+                    }
+                } footer: {
+                    if !entries.isEmpty { Text("Tap to change it, or swipe left to unblock.") }
+                }
+                NavigationLink("Block days or hours") {
+                    BlockEditor(entry: nil, api: api) { await load() }
+                }
+            }
+            .navigationTitle("Blocked time")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+            }
+            .task { await load() }
+            .alert("Still blocked", isPresented: $failed) {
+                Button("OK") {}
+            } message: {
+                Text("That didn't go through. Check Settings for the reason.")
+            }
+        }
+        .tint(.brandPink)
+    }
+
+    private func load() async {
+        if let loaded = await BlockedTime.load(api) {
+            entries = loaded
+            message = "Nothing blocked."
+        } else if !Task.isCancelled {
+            message = "Blocked time isn't loading. Details are in Settings."
+        }
+    }
+
+    private func remove(_ entry: BlockedTime) async {
+        if await api("/admin/calendar/blocks/\(entry.id)", "DELETE", nil).status == 200 {
+            entries.removeAll { $0.id == entry.id }
         } else {
-            problem = "Still blocked. Try again."
+            failed = true
         }
     }
 }
@@ -4221,39 +4137,59 @@ private struct DayHours: View {
 }
 
 private struct BlockEditor: View {
+    let entry: BlockedTime?
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     let onSaved: @MainActor () async -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var start = Calendar.current.nextDate(after: Date(), matching: DateComponents(minute: 0), matchingPolicy: .nextTime) ?? Date()
-    @State private var end = (Calendar.current.nextDate(after: Date(), matching: DateComponents(minute: 0), matchingPolicy: .nextTime) ?? Date()).addingTimeInterval(3600)
+    @State private var wholeDays = true
+    @State private var start = Date()
+    @State private var end = Date()
     @State private var note = ""
+    @State private var ready = false
     @State private var saving = false
     @State private var problem = ""
     @State private var booked = 0
     @State private var showBooked = false
 
+    private var parts: DatePickerComponents { wholeDays ? .date : [.date, .hourAndMinute] }
+
     var body: some View {
         Form {
             Section {
-                DatePicker("From", selection: $start)
-                DatePicker("Until", selection: $end, in: start...)
+                Toggle("Whole day", isOn: $wholeDays)
+                DatePicker(wholeDays ? "First day" : "From", selection: $start, displayedComponents: parts)
+                DatePicker(wholeDays ? "Last day" : "Until", selection: $end, in: start..., displayedComponents: parts)
                 TextField("Note, just for you (optional)", text: $note)
             } footer: {
-                Text("Nobody can book during this time. It doesn't cancel anyone already booked.")
+                Text("Nobody can book then. It doesn't cancel anyone already booked.")
             }
             if !problem.isEmpty { Text(problem).foregroundStyle(.brandPink) }
         }
         .environment(\.timeZone, tacoma)
         .tint(.brandPink)
-        .navigationTitle("Block time")
+        .navigationTitle(entry == nil ? "Block time" : "Change blocked time")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") { Task { await save() } }.disabled(saving)
             }
         }
-        .onChange(of: start) { old, new in end = max(end.addingTimeInterval(new.timeIntervalSince(old)), new.addingTimeInterval(900)) }
+        .onAppear {
+            guard !ready else { return }
+            ready = true
+            if let entry {
+                wholeDays = entry.wholeDays
+                start = entry.from
+                // A whole day ends at midnight, which would show as the next day.
+                end = entry.wholeDays ? entry.until.addingTimeInterval(-1) : entry.until
+                note = entry.note
+            } else {
+                start = Calendar.current.nextDate(after: Date(), matching: DateComponents(minute: 0), matchingPolicy: .nextTime) ?? Date()
+                end = start.addingTimeInterval(3600)
+            }
+        }
+        .onChange(of: start) { _, new in if end < new { end = wholeDays ? new : new.addingTimeInterval(3600) } }
         .alert("Time blocked", isPresented: $showBooked) {
             Button("OK") { dismiss() }
         } message: {
@@ -4268,8 +4204,17 @@ private struct BlockEditor: View {
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = tacoma
         f.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        var (from, until) = (f.string(from: start), f.string(from: end))
+        if wholeDays {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = tacoma
+            let after = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: max(start, end))) ?? end
+            from = f.string(from: calendar.startOfDay(for: start))
+            until = f.string(from: after)
+        }
         struct Reply: Decodable { let booked: Int }
-        let result = await api("/admin/calendar/blocks", "POST", ["start": f.string(from: start), "end": f.string(from: end), "note": note])
+        let path = entry.map { "/admin/calendar/blocks/\($0.id)" } ?? "/admin/calendar/blocks"
+        let result = await api(path, entry == nil ? "POST" : "PUT", ["start": from, "end": until, "note": note])
         guard result.status == 200, let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else {
             problem = result.status == 0 ? "No answer. Check the list before you try again." : problemText(result.body)
             return
@@ -4716,8 +4661,8 @@ private struct StockItem: Decodable, Identifiable, Hashable {
 
     // The day it goes bad: what's printed on it, or how long it lasts once opened, whichever is first.
     var useBy: Date? {
-        let printed = expires.map(TimeOff.date)
-        let once = opened.map(TimeOff.date).flatMap { day in
+        let printed = expires.map(dayDate)
+        let once = opened.map(dayDate).flatMap { day in
             goodWeeks.flatMap { Calendar.current.date(byAdding: .weekOfYear, value: $0, to: day) }
         }
         return [printed, once].compactMap { $0 }.min()
@@ -5098,9 +5043,9 @@ private struct StockEditor: View {
         _store = State(initialValue: item?.store ?? store)
         _price = State(initialValue: item?.priceCents.map { String(format: "%.2f", Double($0) / 100) } ?? "")
         _hasExpires = State(initialValue: item?.expires != nil)
-        _expires = State(initialValue: item?.expires.map(TimeOff.date) ?? Date())
+        _expires = State(initialValue: item?.expires.map(dayDate) ?? Date())
         _hasOpened = State(initialValue: item?.goodWeeks != nil)
-        _opened = State(initialValue: item?.opened.map(TimeOff.date) ?? Date())
+        _opened = State(initialValue: item?.opened.map(dayDate) ?? Date())
         _goodWeeks = State(initialValue: item?.goodWeeks ?? 4)
     }
 
@@ -5839,9 +5784,6 @@ private struct OpsTab: View {
     let statusMessage: String
     let onSaveToken: () -> Void
 
-    @State private var confirmQuestions = false
-    @State private var addingQuestions = false
-    @State private var questionsResult = ""
     @State private var showToken = false
     @State private var tokenNote = ""
 
@@ -5867,30 +5809,6 @@ private struct OpsTab: View {
         tokenNote = "Copied for 2 minutes."
     }
 
-    private func addQuestions() async {
-        struct Reply: Decodable { let total: Int; let next: Int?; let failed: [String] }
-        addingQuestions = true
-        defer { addingQuestions = false }
-        questionsResult = "Updating booking links..."
-        var offset: Int? = 0
-        var total = 0
-        var failed: [String] = []
-        while let current = offset {
-            let result = await api("/admin/cal-questions", "POST", ["offset": current])
-            guard result.status == 200,
-                  let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else {
-                questionsResult = "Stopped before finishing. It's safe to tap again. \(result.body)"
-                return
-            }
-            total = reply.total
-            failed += reply.failed
-            offset = reply.next
-        }
-        questionsResult = failed.isEmpty
-            ? "All \(total) booking links are up to date."
-            : "Done on \(total - failed.count) of \(total). Problems:\n" + failed.joined(separator: "\n")
-    }
-
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -5906,7 +5824,7 @@ private struct OpsTab: View {
                     NavigationLink {
                         CalendarSettings(api: api)
                     } label: {
-                        Label("New calendar (testing)", systemImage: "calendar")
+                        Label("Calendar and hours", systemImage: "calendar")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .brandGlassRow()
@@ -5934,24 +5852,6 @@ private struct OpsTab: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .brandGlassRow()
-                    }
-                    Button { confirmQuestions = true } label: {
-                        Label("Update Cal.com booking links", systemImage: "list.clipboard")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                            .brandGlassRow()
-                    }
-                    .disabled(addingQuestions)
-                    .confirmationDialog(
-                        "On every booking link: ask for phone, allergies and medications, and keep bookings unconfirmed until a card is saved?",
-                        isPresented: $confirmQuestions,
-                        titleVisibility: .visible
-                    ) {
-                        Button("Update links") { Task { await addQuestions() } }
-                        Button("Cancel", role: .cancel) {}
-                    }
-                    if !questionsResult.isEmpty {
-                        Text(questionsResult).font(.footnote).foregroundStyle(.brandMuted)
                     }
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Cloudflare Worker Connection")
