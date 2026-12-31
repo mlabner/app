@@ -342,7 +342,7 @@ let privateSession: URLSession = {
     return URLSession(configuration: setup)
 }()
 
-let defaultWorkerURL = "https://estheticsbykel.cb4vzq9scc.workers.dev"
+let defaultWorkerURL = "https://estheticsbykel.com"
 
 func workerBase(_ address: String) -> String? {
     let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5850,8 +5850,8 @@ enum KeychainStore {
     // Your website's address, only saved if you change it in Settings.
     static var address: String {
         get {
-            // The address from before the name change doesn't work anymore.
-            guard let saved = read(item(iCloud: false, account: "address")), !saved.contains("estheticsbykel.") else { return defaultWorkerURL }
+            // Older addresses, from before the website had its own domain
+            guard let saved = read(item(iCloud: false, account: "address")), !saved.contains(".workers.dev") else { return defaultWorkerURL }
             return saved
         }
         set {
