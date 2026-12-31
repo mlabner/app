@@ -5849,7 +5849,11 @@ enum KeychainStore {
 
     // Your website's address, only saved if you change it in Settings.
     static var address: String {
-        get { read(item(iCloud: false, account: "address")) ?? defaultWorkerURL }
+        get {
+            // The address from before the name change doesn't work anymore.
+            guard let saved = read(item(iCloud: false, account: "address")), !saved.contains("estheticsbykel.") else { return defaultWorkerURL }
+            return saved
+        }
         set {
             if newValue.isEmpty || newValue == defaultWorkerURL {
                 SecItemDelete(item(iCloud: false, account: "address") as CFDictionary)
