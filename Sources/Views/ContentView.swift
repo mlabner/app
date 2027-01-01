@@ -1397,7 +1397,8 @@ private struct BookingsTab: View {
                         selectedUID: $selectedBookingUID,
                         onAction: onAction,
                         loadSlots: loadSlots,
-                        api: api
+                        api: api,
+                        refresh: onRefresh
                     )
                     WaitlistSection(waitlist: $waitlist, failed: waitlistFailed, api: api)
                 }
@@ -3881,7 +3882,9 @@ private struct ScheduleSection: View {
     let onAction: (String, [String: Any]) -> Void
     let loadSlots: (BookingItem, Date) async -> [Date]?
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let refresh: @MainActor () async -> Void
 
+    @State private var adding = false
     @State private var day = Date()
     @State private var showWeek = false
     @State private var moving: BookingItem?
@@ -4020,6 +4023,8 @@ private struct ScheduleSection: View {
             }
             .pickerStyle(.segmented)
             DatePicker("Date", selection: $day, displayedComponents: .date)
+            Button("Add a booking") { adding = true }
+                .brandGlassButton()
             Button("Block time or days off") { showTimeOff = true }
                 .brandGlassButton()
 
@@ -4051,6 +4056,13 @@ private struct ScheduleSection: View {
         .sheet(item: $moving) { item in
             SlotPickerSheet(item: item, loadSlots: loadSlots) { slot in
                 onAction(path(item, "reschedule"), ["start": slot.ISO8601Format(), "pending": item.pending == true])
+            }
+        }
+        .sheet(isPresented: $adding) {
+            NewBookingSheet(api: api, day: max(day, Date())) { uid, start in
+                day = start
+                await refresh()
+                selectedUID = uid
             }
         }
         .sheet(isPresented: $showTimeOff, onDismiss: { Task { await loadTimeOff() } }) {
@@ -4531,6 +4543,231 @@ private struct BlockEditor: View {
         await onSaved()
         booked = reply.booked
         if booked > 0 { showBooked = true } else { dismiss() }
+    }
+}
+
+// Books someone yourself, from a DM, a text or in person
+private struct NewBookingSheet: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let onAdded: @MainActor (String, Date) async -> Void
+
+    private struct Service: Decodable { let name: String; let price: Double? }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var id = UUID().uuidString // the same for every try, so a booking is never added twice
+    @State private var clients: [ClientRef] = []
+    @State private var services: [Service] = []
+    @State private var clientID = ""
+    @State private var name = ""
+    @State private var phone = ""
+    @State private var email = ""
+    @State private var picked: [String] = []
+    @State private var day: Date
+    @State private var minutes = 0 // 0 until the website says how long the services take
+    @State private var ownLength = false
+    @State private var slots: [Date]?
+    @State private var start: Date?
+    @State private var anyTime = false
+    @State private var tell = true
+    @State private var askCard = true
+    @State private var loadingTimes = false
+    @State private var saving = false
+    @State private var loadProblem = ""
+    @State private var problem = ""
+
+    init(
+        api: @escaping @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String), day: Date,
+        onAdded: @escaping @MainActor (String, Date) async -> Void
+    ) {
+        self.api = api
+        self.onAdded = onAdded
+        _day = State(initialValue: day)
+    }
+
+    private var hasEmail: Bool { !email.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var ready: Bool {
+        !name.trimmingCharacters(in: .whitespaces).isEmpty && !picked.isEmpty && minutes > 0 && (anyTime || start != nil)
+    }
+
+    // Changes whenever the open times need to be looked up again
+    private var timesKey: String { "\(isoDay(day))|\(picked.joined(separator: "|"))|\(ownLength ? minutes : 0)" }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !loadProblem.isEmpty {
+                    Section {
+                        Text(loadProblem).foregroundStyle(.brandPink)
+                        Button("Try again") { Task { await load() } }
+                    }
+                }
+                Section("Client") {
+                    Picker("Client", selection: $clientID) {
+                        Text("New client").tag("")
+                        ForEach(clients) { Text($0.name).tag($0.id) }
+                    }
+                    .pickerStyle(.navigationLink)
+                    TextField("Name", text: $name).textContentType(.name)
+                    TextField("Phone", text: $phone).keyboardType(.phonePad)
+                    TextField("Email", text: $email)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section("Service") {
+                    NavigationLink {
+                        List(services, id: \.name) { service in
+                            Button {
+                                ownLength = false
+                                if let index = picked.firstIndex(of: service.name) { picked.remove(at: index) } else { picked.append(service.name) }
+                            } label: {
+                                HStack {
+                                    Text(service.name).foregroundStyle(.brandText)
+                                    Spacer()
+                                    if let price = service.price { Text(price, format: .currency(code: "USD").precision(.fractionLength(0...2))).foregroundStyle(.brandMuted) }
+                                    Image(systemName: picked.contains(service.name) ? "checkmark.circle.fill" : "circle").foregroundStyle(.brandPink)
+                                }
+                            }
+                            .accessibilityAddTraits(picked.contains(service.name) ? .isSelected : [])
+                        }
+                        .navigationTitle("Services")
+                    } label: {
+                        Text(picked.isEmpty ? "Pick services" : picked.joined(separator: " + "))
+                            .foregroundStyle(picked.isEmpty ? .brandMuted : .brandText)
+                    }
+                    if minutes > 0 {
+                        Stepper("Takes \(lengthText(minutes))", value: Binding(get: { minutes }, set: { minutes = $0; ownLength = true }), in: 5...720, step: 5)
+                    }
+                }
+                Section {
+                    DatePicker("Date", selection: $day, in: Calendar.current.startOfDay(for: Date())..., displayedComponents: .date)
+                    Toggle("Any time", isOn: $anyTime)
+                    if anyTime {
+                        DatePicker("Time", selection: $day, displayedComponents: .hourAndMinute)
+                    } else if picked.isEmpty {
+                        Text("Pick a service to see open times.").foregroundStyle(.brandMuted)
+                    } else if loadingTimes {
+                        ProgressView()
+                    } else if let slots {
+                        if slots.isEmpty {
+                            Text("Nothing is open that day. Try another date, or turn on Any time.").foregroundStyle(.brandMuted)
+                        } else {
+                            Picker("Time", selection: $start) {
+                                Text("Pick a time").tag(Date?.none)
+                                ForEach(slots, id: \.self) { Text($0.formatted(date: .omitted, time: .shortened)).tag(Date?.some($0)) }
+                            }
+                        }
+                    } else {
+                        Text("Open times didn't load. Check your connection and change the date to try again.").foregroundStyle(.brandPink)
+                    }
+                } header: {
+                    Text("When")
+                } footer: {
+                    if anyTime { Text("Lets you book outside your hours or during blocked time. It still won't double book you.") }
+                }
+                Section {
+                    Toggle("Send confirmation", isOn: $tell)
+                    Toggle("Ask for a card on file", isOn: Binding(get: { askCard && tell && hasEmail }, set: { askCard = $0 }))
+                        .disabled(!tell || !hasEmail)
+                } footer: {
+                    Text(tell
+                        ? "Emails them if you added an email, and your shortcut texts them if you added a phone number. You can only charge the 50% fee if they save a card."
+                        : "They won't hear about it now. If you added an email, they still get a reminder the day before.")
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Add a booking")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if saving { ProgressView() } else { Button("Book") { Task { await save() } }.disabled(!ready) }
+                }
+            }
+            .tint(.brandPink)
+            .interactiveDismissDisabled(saving || !picked.isEmpty || !name.isEmpty)
+            .task { await load() }
+            .task(id: timesKey) { await loadTimes() }
+            .onChange(of: clientID) { _, picked in Task { await fill(picked) } }
+            .alert("Not booked", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
+                Button("OK") {}
+            } message: {
+                Text(problem)
+            }
+        }
+    }
+
+    private func load() async {
+        struct Files: Decodable { let clients: [ClientRef] }
+        struct Menu: Decodable { let services: [Service] }
+        let menu = await api("/admin/new-booking", "GET", nil)
+        let files = await api("/admin/clients", "GET", nil)
+        if let list = try? JSONDecoder().decode(Files.self, from: Data(files.body.utf8)).clients {
+            clients = list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+        if let list = try? JSONDecoder().decode(Menu.self, from: Data(menu.body.utf8)).services {
+            services = list
+            loadProblem = files.status == 200 ? "" : "Your clients didn't load, but you can still type their details."
+        } else if !Task.isCancelled {
+            loadProblem = "Your services didn't load."
+        }
+    }
+
+    // Fills in what's saved for the client you picked
+    private func fill(_ chosen: String) async {
+        name = clients.first { $0.id == chosen }?.name ?? ""
+        phone = ""
+        email = ""
+        guard !chosen.isEmpty else { return }
+        let result = await api("/admin/clients/\(chosen)", "GET", nil)
+        guard clientID == chosen, result.status == 200,
+              let client = try? JSONDecoder().decode(Client.self, from: Data(result.body.utf8)) else { return }
+        name = client.name
+        phone = client.phone
+        email = client.email
+    }
+
+    private func loadTimes() async {
+        start = nil
+        slots = nil
+        guard !picked.isEmpty else {
+            minutes = 0
+            return
+        }
+        loadingTimes = true
+        struct Reply: Decodable { let minutes: Int; let slots: [String] }
+        var parts = URLComponents()
+        parts.queryItems = picked.map { URLQueryItem(name: "service", value: $0) } + [URLQueryItem(name: "date", value: isoDay(day))]
+            + (ownLength ? [URLQueryItem(name: "minutes", value: String(minutes))] : [])
+        // A plus sign would turn into a space.
+        let query = (parts.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+        let result = await api("/admin/new-booking?\(query)", "GET", nil)
+        if Task.isCancelled { return }
+        loadingTimes = false
+        guard result.status == 200, let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else { return }
+        if !ownLength { minutes = reply.minutes }
+        slots = reply.slots.compactMap(serverDate)
+    }
+
+    private func save() async {
+        dismissKeyboard()
+        saving = true
+        defer { saving = false }
+        // Any time is to the minute, without leftover seconds.
+        let exact = Date(timeIntervalSince1970: (day.timeIntervalSince1970 / 60).rounded(.down) * 60)
+        guard let time = anyTime ? exact : start else { return }
+        struct Reply: Decodable { let uid: String }
+        let result = await api("/admin/new-booking", "POST", [
+            "id": id, "clientId": clientID, "name": name, "phone": phone, "email": email.trimmingCharacters(in: .whitespaces),
+            "services": picked, "minutes": minutes, "start": time.ISO8601Format(), "anyTime": anyTime,
+            "tell": tell, "askCard": askCard && tell && hasEmail
+        ])
+        guard (200...299).contains(result.status), let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else {
+            problem = result.status == 0 ? "No answer. Tap Book again. It won't be added twice." : problemText(result.body)
+            return
+        }
+        await onAdded(reply.uid, time)
+        dismiss()
     }
 }
 
