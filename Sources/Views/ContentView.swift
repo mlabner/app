@@ -2263,7 +2263,7 @@ private enum ClientFilePDF {
             heading("Who handles your information")
             for line in [
                 "Cloudflare (cloudflare.com): storage of your bookings, your answers to the booking questions and this client file.",
-                "Resend (resend.com): the emails about your appointments, including your phone number, and gift card emails.",
+                "Resend (resend.com): the emails about your appointments, and gift card emails.",
                 "Stripe (stripe.com): your name, email, the service booked and your saved card.",
                 "EpassCard (epasscard.com): your first name and visit count, only if you have a punch card."
             ] { write(line, body) }
