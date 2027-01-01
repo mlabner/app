@@ -1430,6 +1430,7 @@ private struct Client: Codable, Identifiable, Equatable {
     var medications = ""
     var serviceNotes = ""
     var photoPermission = false
+    var noTexts: Bool?
     var visits: [String] = []
     var consents: [ConsentSummary]?
 }
@@ -2244,6 +2245,7 @@ private enum ClientFilePDF {
             fact("Allergies and skin conditions", client.allergies)
             fact("Medications and strong skincare", client.medications)
             fact("Photos", client.photoPermission ? "Allowed" : "Not allowed")
+            fact("Texts", client.noTexts == true ? "Asked for no texts" : "Allowed")
             fact("Service notes", client.serviceNotes)
 
             heading("Visit notes")
@@ -2534,6 +2536,10 @@ private struct ClientSheet: View {
                     TextField("Email", text: $client.email)
                         .keyboardType(.emailAddress)
                         .textInputAutocapitalization(.never)
+                    Toggle("Don't text", isOn: Binding(
+                        get: { client.noTexts ?? false },
+                        set: { client.noTexts = $0 || saved?.noTexts != nil ? $0 : nil }
+                    ))
                 }
                 Section("Before every service") {
                     TextField("Allergies and skin conditions", text: $client.allergies, axis: .vertical)
