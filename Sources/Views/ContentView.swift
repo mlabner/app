@@ -4,6 +4,7 @@ import PhotosUI
 import Vision
 import UniformTypeIdentifiers
 import UIKit
+import ImageIO
 import Network
 import Charts
 import PDFKit
@@ -2170,6 +2171,249 @@ private struct PunchSettings: View {
         dismissKeyboard()
         let result = await api("/admin/loyalty", "PUT", ["on": on, "visits": visits, "reward": reward])
         note = result.status == 200 && show(result.body) ? "Saved" : problemText(result.body)
+    }
+}
+
+// A photo under My Work on the website
+private struct WorkPhoto: Codable, Identifiable, Equatable {
+    let id: String
+    var name: String
+}
+
+private struct WorkReply: Decodable { let photos: [WorkPhoto] }
+
+// One you picked that isn't on the website yet
+private struct WorkDraft: Identifiable {
+    let id = UUID().uuidString.lowercased()
+    let photo: Data
+    let small: Data
+    var name = ""
+}
+
+// Made smaller and redrawn, which also leaves out where and when it was taken.
+private func smallerPhoto(_ data: Data, longest: Int, quality: CGFloat) -> Data? {
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: longest
+    ]
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+    return UIImage(cgImage: image).jpegData(compressionQuality: quality)
+}
+
+private struct WorkView: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var photos: [WorkPhoto]?
+    @State private var failed = false
+    @State private var problem = ""
+    @State private var picked: [PhotosPickerItem] = []
+    @State private var drafts: [WorkDraft] = []
+    @State private var posting = false
+    @State private var opening = false
+    @State private var renaming: WorkPhoto?
+    @State private var newName = ""
+    @State private var deleting: WorkPhoto?
+
+    var body: some View {
+        List {
+            if failed {
+                Text(photos == nil ? "Your photos didn't load. Pull down to try again." : "Couldn't refresh, so this may be out of date.")
+                    .foregroundStyle(.brandPink)
+            }
+            if !problem.isEmpty { Text(problem).foregroundStyle(.brandPink) }
+            if opening { ProgressView("Getting your photos ready...") }
+            if let photos {
+                if photos.isEmpty {
+                    Text("No photos yet. My Work stays off your website until you add one.").foregroundStyle(.brandMuted)
+                } else {
+                    Section {
+                        ForEach(photos) { row($0) }
+                            .onMove { from, to in Task { await move(from, to) } }
+                    } footer: {
+                        Text("Hold and drag to change the order. Tap one to change its name. Swipe left to delete it.")
+                    }
+                }
+            } else if !failed {
+                Text("Loading your photos...").foregroundStyle(.brandMuted)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.brandBg.ignoresSafeArea())
+        .tint(.brandPink)
+        .navigationTitle("My Work")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            PhotosPicker(selection: $picked, maxSelectionCount: 10, selectionBehavior: .ordered, matching: .images) {
+                Label("Add photos", systemImage: "plus")
+            }
+            .disabled(opening || photos == nil)
+        }
+        .refreshable { await Task { await load() }.value }
+        .task { if photos == nil { await load() } }
+        .onChange(of: picked) { _, items in
+            if !items.isEmpty { Task { await open(items) } }
+        }
+        .sheet(isPresented: $posting, onDismiss: { drafts = [] }) {
+            PostWorkSheet(drafts: $drafts, api: api) { photos = $0 }
+        }
+        .alert("Name this photo", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { photo in
+            TextField("Like Classic Full Set", text: $newName)
+            Button("Save") { Task { await send("/admin/work/\(photo.id)", "PATCH", ["name": newName]) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("It shows on the photo. Leave it empty for no name.")
+        }
+        .confirmationDialog("Delete this photo from your website?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { photo in
+            Button("Delete photo", role: .destructive) { Task { await send("/admin/work/\(photo.id)", "DELETE", nil) } }
+            Button("Keep it", role: .cancel) {}
+        } message: { _ in
+            Text("The one in your phone's photos stays.")
+        }
+    }
+
+    private func row(_ photo: WorkPhoto) -> some View {
+        Button {
+            newName = photo.name
+            renaming = photo
+        } label: {
+            HStack(spacing: 14) {
+                AsyncImage(url: URL(string: "\(workerBase(KeychainStore.address) ?? defaultWorkerURL)/work/\(photo.id)-small.jpg")) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    Color.brandSurface
+                }
+                .frame(width: 64, height: 80)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+                Text(photo.name.isEmpty ? "No name" : photo.name)
+                    .foregroundStyle(photo.name.isEmpty ? .brandMuted : .brandText)
+            }
+        }
+        .swipeActions(allowsFullSwipe: false) {
+            Button("Delete", role: .destructive) { deleting = photo }
+        }
+    }
+
+    private func load() async {
+        let result = await api("/admin/work", "GET", nil)
+        if Task.isCancelled { return }
+        if result.status == 200, let reply = try? JSONDecoder().decode(WorkReply.self, from: Data(result.body.utf8)) {
+            photos = reply.photos
+            failed = false
+        } else {
+            failed = true
+        }
+    }
+
+    // Every change answers with the whole list, so this always shows what's really on the website.
+    private func send(_ path: String, _ method: String, _ body: [String: Any]?) async {
+        problem = ""
+        let result = await api(path, method, body)
+        if result.status == 200, let reply = try? JSONDecoder().decode(WorkReply.self, from: Data(result.body.utf8)) {
+            photos = reply.photos
+        } else {
+            problem = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body)
+            await load()
+        }
+    }
+
+    private func move(_ from: IndexSet, _ to: Int) async {
+        guard var order = photos else { return }
+        order.move(fromOffsets: from, toOffset: to)
+        photos = order
+        await send("/admin/work", "PUT", ["order": order.map(\.id)])
+    }
+
+    private func open(_ items: [PhotosPickerItem]) async {
+        picked = []
+        problem = ""
+        opening = true
+        var ready: [WorkDraft] = []
+        for item in items {
+            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+            let draft = await Task.detached { () -> WorkDraft? in
+                guard let photo = smallerPhoto(data, longest: 1600, quality: 0.8),
+                      let small = smallerPhoto(data, longest: 560, quality: 0.75) else { return nil }
+                return WorkDraft(photo: photo, small: small)
+            }.value
+            if let draft { ready.append(draft) }
+        }
+        opening = false
+        if ready.count < items.count { problem = "\(items.count - ready.count) of those photos couldn't be opened." }
+        drafts = ready
+        posting = !ready.isEmpty
+    }
+}
+
+// Shows what you picked before any of it goes public.
+private struct PostWorkSheet: View {
+    @Binding var drafts: [WorkDraft]
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let onPosted: @MainActor ([WorkPhoto]) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var sending = false
+    @State private var problem = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    ForEach($drafts) { $draft in
+                        HStack(spacing: 14) {
+                            if let image = UIImage(data: draft.small) {
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 64, height: 80)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    .accessibilityHidden(true)
+                            }
+                            TextField("Name, like Classic Full Set", text: $draft.name)
+                        }
+                    }
+                    .onDelete { drafts.remove(atOffsets: $0) }
+                } footer: {
+                    Text("Anyone can see these on your website. Only post a client's photo if they told you yes to posting it. Names are optional.")
+                }
+                .disabled(sending)
+                Section {
+                    Button(sending ? "Posting..." : "Post to website") { Task { await post() } }
+                        .disabled(sending || drafts.isEmpty)
+                    if !problem.isEmpty { Text(problem).foregroundStyle(.brandPink) }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .tint(.brandPink)
+            .navigationTitle(drafts.count == 1 ? "Post photo" : "Post photos")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(sending) }
+            }
+            .interactiveDismissDisabled()
+        }
+    }
+
+    // One at a time. Any that don't go through stay here to try again, and none can post twice.
+    private func post() async {
+        dismissKeyboard()
+        sending = true
+        defer { sending = false }
+        problem = ""
+        while let draft = drafts.first {
+            let result = await api("/admin/work", "POST", [
+                "id": draft.id, "name": draft.name, "photo": draft.photo.base64EncodedString(), "small": draft.small.base64EncodedString()
+            ])
+            guard result.status == 200, let reply = try? JSONDecoder().decode(WorkReply.self, from: Data(result.body.utf8)) else {
+                problem = result.status == 0 ? "No answer. Check your connection and tap Post again." : problemText(result.body)
+                return
+            }
+            onPosted(reply.photos)
+            drafts.removeFirst()
+        }
+        dismiss()
     }
 }
 
@@ -6715,6 +6959,14 @@ private struct OpsTab: View {
                         WebsiteEditor(api: api)
                     } label: {
                         Label("Edit website", systemImage: "globe")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .brandGlassRow()
+                    }
+                    NavigationLink {
+                        WorkView(api: api)
+                    } label: {
+                        Label("My Work photos", systemImage: "photo.on.rectangle")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .brandGlassRow()
