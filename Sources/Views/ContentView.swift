@@ -2216,7 +2216,10 @@ private struct WorkView: View {
     @State private var newName = ""
     @State private var deleting: WorkPhoto?
 
-    var body: some View {
+    private var askingName: Binding<Bool> { Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }) }
+    private var askingDelete: Binding<Bool> { Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }) }
+
+    private var list: some View {
         List {
             if failed {
                 Text(photos == nil ? "Your photos didn't load. Pull down to try again." : "Couldn't refresh, so this may be out of date.")
@@ -2242,36 +2245,47 @@ private struct WorkView: View {
         .scrollContentBackground(.hidden)
         .background(Color.brandBg.ignoresSafeArea())
         .tint(.brandPink)
-        .navigationTitle("My Work")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            PhotosPicker(selection: $picked, maxSelectionCount: 10, selectionBehavior: .ordered, matching: .images) {
-                Label("Add photos", systemImage: "plus")
-            }
-            .disabled(opening || photos == nil)
-        }
         .refreshable { await Task { await load() }.value }
         .task { if photos == nil { await load() } }
-        .onChange(of: picked) { _, items in
-            if !items.isEmpty { Task { await open(items) } }
-        }
-        .sheet(isPresented: $posting, onDismiss: { drafts = [] }) {
-            PostWorkSheet(drafts: $drafts, api: api) { photos = $0 }
-        }
-        .alert("Name this photo", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { photo in
-            TextField("Like Classic Full Set", text: $newName)
-            Button("Save") { Task { await send("/admin/work/\(photo.id)", "PATCH", ["name": newName]) } }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("It shows on the photo. Leave it empty for no name.")
-        }
-        .confirmationDialog("Delete this photo from your website?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { photo in
-            Button("Delete photo", role: .destructive) { Task { await send("/admin/work/\(photo.id)", "DELETE", nil) } }
-            Button("Keep it", role: .cancel) {}
-        } message: { _ in
-            Text("The one in your phone's photos stays.")
-        }
     }
+
+    private var page: some View {
+        list
+            .navigationTitle("My Work")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                PhotosPicker(selection: $picked, maxSelectionCount: 10, selectionBehavior: .ordered, matching: .images) {
+                    Label("Add photos", systemImage: "plus")
+                }
+                .disabled(opening || photos == nil)
+            }
+            .onChange(of: picked) { _, items in
+                if !items.isEmpty { Task { await open(items) } }
+            }
+            .sheet(isPresented: $posting, onDismiss: { drafts = [] }) {
+                PostWorkSheet(drafts: $drafts, api: api) { photos = $0 }
+            }
+    }
+
+    var body: some View {
+        page
+            .alert("Name this photo", isPresented: askingName, presenting: renaming) { photo in
+                TextField("Like Classic Full Set", text: $newName)
+                Button("Save") { Task { await rename(photo) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("It shows on the photo. Leave it empty for no name.")
+            }
+            .confirmationDialog("Delete this photo from your website?", isPresented: askingDelete, titleVisibility: .visible, presenting: deleting) { photo in
+                Button("Delete photo", role: .destructive) { Task { await delete(photo) } }
+                Button("Keep it", role: .cancel) {}
+            } message: { _ in
+                Text("The one in your phone's photos stays.")
+            }
+    }
+
+    private func rename(_ photo: WorkPhoto) async { await send("/admin/work/\(photo.id)", "PATCH", ["name": newName]) }
+    private func delete(_ photo: WorkPhoto) async { await send("/admin/work/\(photo.id)", "DELETE", nil) }
 
     private func row(_ photo: WorkPhoto) -> some View {
         Button {
