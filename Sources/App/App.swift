@@ -6,6 +6,11 @@ struct EstheticsAdminApp: App {
     // Nothing stays on the phone except the token in the Keychain. This clears what older versions
     // left, plus anything iOS put in the temporary folder, like camera photos.
     init() {
+        // Every time in the app is the time at your business, even when you travel.
+        setenv("TZ", "America/Los_Angeles", 1)
+        NSTimeZone.resetSystemTimeZone()
+        if let tacoma = TimeZone(identifier: "America/Los_Angeles") { NSTimeZone.default = tacoma }
+
         let files = FileManager.default
         if let id = Bundle.main.bundleIdentifier {
             try? files.removeItem(at: .cachesDirectory.appending(path: id))
@@ -31,6 +36,7 @@ struct EstheticsAdminApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .environment(\.timeZone, TimeZone(identifier: "America/Los_Angeles") ?? .current)
         }
     }
 }
