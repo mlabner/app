@@ -2533,7 +2533,7 @@ private enum ClientFilePDF {
     private static var width: CGFloat { page.width - margin * 2 }
     private static var tallest: CGFloat { page.height - margin * 2 }
 
-    static func make(client: Client, forms: [SignedConsent], punches: PunchState) -> Data {
+    static func make(client: Client, forms: [SignedConsent], punches: PunchState, payments: [ClientPayment]) -> Data {
         UIGraphicsPDFRenderer(bounds: page).pdfData { context in
             context.beginPage()
             var y = margin
@@ -2602,11 +2602,17 @@ private enum ClientFilePDF {
             write("\(punches.count) of \(punches.visits) punches.", body)
             for reward in punches.rewards { write("Reward used: \(reward.reward), \(signedDate(reward.at))", body) }
 
+            heading("Payments")
+            if payments.isEmpty { write("Nothing saved", body) }
+            for payment in payments {
+                write(([shortDate(payment.date), payment.service ?? "", payment.method].filter { !$0.isEmpty } + [payment.amount]).joined(separator: ", "), body)
+            }
+
             heading("Who handles your information")
             for line in [
-                "Cloudflare (cloudflare.com): storage of your bookings, your answers to the booking questions and this client file.",
+                "Cloudflare (cloudflare.com): storage of your bookings, your answers to the booking questions and this client file, including what you paid.",
                 "Resend (resend.com): the emails about your appointments, gift card emails, and emails about your next visit if you said yes.",
-                "Stripe (stripe.com): your name, email, the service booked and your saved card.",
+                "Stripe (stripe.com): your name, email, the service booked, your saved card and card payments at your appointments.",
                 "EpassCard (epasscard.com): your first name and visit count, only if you have a punch card."
             ] { write(line, body) }
 
@@ -2780,6 +2786,212 @@ private struct ClientFileEmail: UIViewControllerRepresentable {
 }
 
 // Their saved card, in the client file
+// A payment that's marked with who it was from
+struct ClientPayment: Decodable, Identifiable {
+    let id: String
+    let cents: Int
+    let refundedCents: Int
+    let method: String
+    let date: Double
+    let service: String?
+    let stripe: Bool
+
+    var amount: String {
+        refundedCents > 0 ? "\(money(cents)), refunded \(money(refundedCents))" : money(cents)
+    }
+}
+
+// Everything a client has paid, in their file
+private struct PaymentsSection: View {
+    let clientID: String
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var payments: [ClientPayment]?
+    @State private var problem = false
+
+    var body: some View {
+        Section("Payments") {
+            if let payments, !payments.isEmpty {
+                ForEach(payments) { row($0) }
+            } else {
+                Text(payments != nil ? "None yet" : problem ? "Their payments didn't load." : "Loading payments...")
+                    .foregroundStyle(.brandMuted)
+            }
+        }
+        .task(id: clientID) { await load() }
+    }
+
+    private func row(_ payment: ClientPayment) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent(shortDate(payment.date), value: payment.amount)
+            Text([payment.service ?? "", payment.method].filter { !$0.isEmpty }.joined(separator: ", "))
+                .font(.caption).foregroundStyle(.brandMuted)
+        }
+    }
+
+    private func load() async {
+        let result = await api("/admin/clients/\(clientID)/payments", "GET", nil)
+        if let fresh = try? JSONDecoder().decode(ClientPayments.self, from: Data(result.body.utf8)) {
+            payments = fresh.payments
+        } else if !Task.isCancelled {
+            problem = true
+        }
+    }
+}
+
+private struct ClientPayments: Decodable { let payments: [ClientPayment] }
+
+// Marks a booking paid: picks the Stripe payment it was, or saves cash and payment apps.
+private struct PaidSheet: View {
+    let booking: BookingItem
+    let clientID: String?
+    let priceCents: Int?
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let onChange: @MainActor () async -> Void
+
+    private struct Found: Decodable, Identifiable { let id: String; let cents: Int; let method: String; let date: Double }
+    private struct Reply: Decodable { let paid: [ClientPayment]; let found: [Found]? }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var id = UUID().uuidString // the same for every try, so a payment is never saved twice
+    @State private var reply: Reply?
+    @State private var amount = ""
+    @State private var method = "Cash"
+    @State private var busy = false
+    @State private var problem = ""
+    @State private var removing: ClientPayment?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !problem.isEmpty { Text(problem).foregroundStyle(.brandPink) }
+                paidSection
+                stripeSection
+                otherSection
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color.brandBg.ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
+            .confirmationDialog(
+                removing?.stripe == true ? "Take their name off this payment? The money isn't touched." : "Delete this payment? It won't count in Money anymore.",
+                isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                titleVisibility: .visible, presenting: removing
+            ) { payment in
+                Button("Undo payment", role: .destructive) { Task { await undo(payment) } }
+                Button("Cancel", role: .cancel) {}
+            }
+            .disabled(busy)
+            .navigationTitle(booking.clientName ?? booking.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+            }
+            .refreshable { await Task { await load() }.value }
+            .task {
+                if let priceCents, amount.isEmpty { amount = String(format: "%.2f", Double(priceCents) / 100) }
+                await load()
+            }
+            .reloadOnReturn { await load() }
+        }
+    }
+
+    @ViewBuilder private var paidSection: some View {
+        if let paid = reply?.paid, !paid.isEmpty {
+            Section("Already marked") {
+                ForEach(paid) { payment in
+                    LabeledContent(payment.method, value: payment.amount)
+                    Button("Undo") { removing = payment }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var stripeSection: some View {
+        Section {
+            if let found = reply?.found {
+                if found.isEmpty { Text("No new payments yet").foregroundStyle(.brandMuted) }
+                ForEach(found) { payment in
+                    Button { Task { await save(["chargeId": payment.id]) } } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(money(payment.cents)).fontWeight(.semibold)
+                            Text("\(payment.method), \(Date(timeIntervalSince1970: payment.date).formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption).foregroundStyle(.brandMuted)
+                        }
+                    }
+                    .foregroundStyle(.brandText)
+                }
+            } else {
+                Text(reply != nil ? "Stripe isn't loading." : problem.isEmpty ? "Loading..." : "Not loaded").foregroundStyle(.brandMuted)
+            }
+            Button("Check again") { Task { await load() } }
+        } header: {
+            Text("Paid by card (tap theirs)")
+        }
+    }
+
+    @ViewBuilder private var otherSection: some View {
+        Section {
+            TextField("Amount (USD)", text: $amount).keyboardType(.decimalPad)
+            Picker("Paid by", selection: $method) {
+                ForEach(["Cash", "Zelle", "Cash App", "Apple Cash", "Other"], id: \.self) { Text($0) }
+            }
+            Button("Save payment") { Task { await saveOther() } }
+                .disabled((dollars(amount) ?? 0) <= 0)
+        } header: {
+            Text("Paid another way")
+        } footer: {
+            Text("This also counts it in Money, so don't log it there too.")
+        }
+    }
+
+    private func load() async {
+        var query = URLComponents()
+        query.queryItems = [
+            URLQueryItem(name: "uid", value: booking.uid),
+            URLQueryItem(name: "at", value: String(Int(booking.startTime.timeIntervalSince1970)))
+        ]
+        let result = await api("/admin/paid?\(query.percentEncodedQuery ?? "")", "GET", nil)
+        if result.status == 200, let fresh = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) {
+            reply = fresh
+        } else if !Task.isCancelled {
+            problem = "Their payments didn't load. Pull down to try again."
+        }
+    }
+
+    private func saveOther() async {
+        guard let paid = dollars(amount), paid > 0 else { return }
+        await save(["id": id, "amountCents": Int((paid * 100).rounded()), "method": method])
+    }
+
+    private func save(_ details: [String: Any]) async {
+        var body = details
+        body["uid"] = booking.uid
+        body["name"] = booking.clientName ?? ""
+        body["service"] = booking.services
+        if let clientID { body["clientId"] = clientID }
+        await send("/admin/paid", "POST", body, closes: true)
+    }
+
+    private func undo(_ payment: ClientPayment) async {
+        await send("/admin/\(payment.stripe ? "paid" : "income")/\(payment.id)", "DELETE", nil, closes: false)
+    }
+
+    private func send(_ path: String, _ verb: String, _ body: [String: Any]?, closes: Bool) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        problem = ""
+        let result = await api(path, verb, body)
+        if result.status == 200 || result.status == 201 {
+            await onChange()
+            if closes { dismiss() } else { await load() }
+        } else {
+            await load()
+            problem = result.status == 0 ? "No answer. Check what's marked here before you try again." : problemText(result.body)
+        }
+    }
+}
+
 private struct CardSection: View {
     let clientID: String
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
@@ -2895,9 +3107,14 @@ private struct ClientSheet: View {
             fileProblem = "The punch card didn't load, so the file would be missing something. Check your connection and try again."
             return
         }
+        let history = await api("/admin/clients/\(person.id)/payments", "GET", nil)
+        guard history.status == 200, let paid = try? JSONDecoder().decode(ClientPayments.self, from: Data(history.body.utf8)) else {
+            fileProblem = "Their payments didn't load, so the file would be missing something. Check your connection and try again."
+            return
+        }
         clientFile = ClientFile(
             name: person.name, email: person.email,
-            data: ClientFilePDF.make(client: person, forms: forms, punches: punches)
+            data: ClientFilePDF.make(client: person, forms: forms, punches: punches, payments: paid.payments)
         )
     }
 
@@ -2978,7 +3195,10 @@ private struct ClientSheet: View {
     }
 
     @ViewBuilder private var notesSections: some View {
-        if !isNew { PunchSection(client: client, api: api) }
+        if !isNew {
+            PunchSection(client: client, api: api)
+            PaymentsSection(clientID: client.id, api: api)
+        }
         Section("Lash map and peel notes") {
             TextField("Curl, length, strength...", text: $client.serviceNotes, axis: .vertical)
         }
@@ -3098,6 +3318,7 @@ struct DayStatus: Decodable {
     let needsForms: [String]?
     let priceCents: Int?
     let punches: Punches?
+    let paid: [ClientPayment]? // nil when payments didn't load
 
     struct Punches: Decodable {
         let count: Int
@@ -3131,6 +3352,7 @@ private struct TodayTab: View {
     @State private var punchProblem = ""
     @State private var rewarding: BookingItem?
     @State private var bookingNext: BookingItem?
+    @State private var paying: BookingItem?
 
     // No-shows leave this screen. They stay in Bookings, where you can undo it.
     private var today: [BookingItem] {
@@ -3210,6 +3432,7 @@ private struct TodayTab: View {
                             flags(status)
                             consentButton(next, status)
                             punchRow(next, status)
+                            paidRow(next, status)
                             if let notes, notes.id == status.clientId {
                                 line("Allergies", notes.allergies)
                                 line("Medications", notes.medications)
@@ -3249,6 +3472,7 @@ private struct TodayTab: View {
                                 if item.uid != next?.uid {
                                     consentButton(item, status)
                                     punchRow(item, status)
+                                    paidRow(item, status)
                                 }
                             }
                             Button("Book next visit", systemImage: "calendar.badge.plus") { bookingNext = item }
@@ -3291,6 +3515,9 @@ private struct TodayTab: View {
             .sheet(item: $bookingNext) { item in
                 NewBookingSheet(api: api, day: Date(), after: item) { _, _ in await refresh() }
             }
+            .sheet(item: $paying) { item in
+                PaidSheet(booking: item, clientID: statuses[item.uid]?.clientId, priceCents: statuses[item.uid]?.priceCents, api: api) { await load() }
+            }
         }
     }
 
@@ -3314,6 +3541,14 @@ private struct TodayTab: View {
             Button("Sign consent form", systemImage: "signature") { signing = ConsentRequest(id: id, forms: forms) }
                 .buttonStyle(.bordered)
         }
+    }
+
+    // Opens their payment. Once it's marked, the button shows what they paid.
+    private func paidRow(_ item: BookingItem, _ status: DayStatus) -> some View {
+        let paid = status.paid ?? []
+        let total = paid.reduce(0) { $0 + $1.cents - $1.refundedCents }
+        return Button(paid.isEmpty ? "Mark paid" : "Paid \(money(total))", systemImage: paid.isEmpty ? "dollarsign.circle" : "checkmark.circle.fill") { paying = item }
+            .buttonStyle(.bordered)
     }
 
     // One punch for each appointment. A full card gives its reward first.
@@ -3745,7 +3980,7 @@ private struct MoneyTab: View {
                 } header: {
                     Text("Log a payment")
                 } footer: {
-                    Text("Card and Apple Pay payments taken through Stripe are already counted.")
+                    Text("For money that isn't from a booking. Card payments taken through Stripe are already counted, and so is anything you marked paid on a booking.")
                 }
                 if let s = summary {
                     Section("Logged payments (swipe to delete)") {
@@ -4323,6 +4558,7 @@ private struct ScheduleSection: View {
     let refresh: @MainActor () async -> Void
 
     @State private var adding = false
+    @State private var paying: BookingItem?
     @State private var bookingNext: BookingItem?
     @State private var needsEmail: BookingItem?
     @State private var cardEmail = ""
@@ -4448,6 +4684,7 @@ private struct ScheduleSection: View {
                 if !started || noShow || item.pending != true {
                     Menu {
                         if item.pending != true { Button("Book next visit") { bookingNext = item } }
+                        if started && item.pending != true { Button("Mark paid") { paying = item } }
                         if !started {
                             if item.pending == true {
                                 Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
@@ -4556,6 +4793,9 @@ private struct ScheduleSection: View {
                 await refresh()
                 selectedUID = uid
             }
+        }
+        .sheet(item: $paying) { item in
+            PaidSheet(booking: item, clientID: nil, priceCents: item.priceCents, api: api) {}
         }
         .sheet(isPresented: $showTimeOff, onDismiss: { Task { await loadTimeOff() } }) {
             BlockedTimeSheet(api: api)
