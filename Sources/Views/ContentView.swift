@@ -2543,6 +2543,10 @@ private struct ClientSheet: View {
     @State private var makingFile = false
     @State private var clientFile: ClientFile?
     @State private var fileProblem = ""
+    @State private var card: CardOnFile?
+    @State private var confirmCard = false
+    @State private var removingCard = false
+    @State private var cardProblem = ""
 
     private var hasChanges: Bool {
         !newVisit.isEmpty || (saved != nil && saved != client)
@@ -2561,6 +2565,20 @@ private struct ClientSheet: View {
         Task {
             if await save(updated, saved) != nil { saved = updated } else { failed = true }
         }
+    }
+
+    private func loadCard() async {
+        guard !isNew else { return }
+        let result = await api("/admin/clients/\(client.id)/card", "GET", nil)
+        if let fresh = try? JSONDecoder().decode(CardOnFile.self, from: Data(result.body.utf8)) { card = fresh }
+    }
+
+    private func removeCard() async {
+        removingCard = true
+        defer { removingCard = false }
+        let result = await api("/admin/clients/\(client.id)/card", "DELETE", nil)
+        if result.status != 200 { cardProblem = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body) }
+        await loadCard()
     }
 
     // Gets every signed form and the punch card first. If one doesn't load there's no file,
@@ -2637,6 +2655,17 @@ private struct ClientSheet: View {
                 } footer: {
                     Text("Only turn on rebooking emails if they told you yes.")
                 }
+                if let card, card.saved {
+                    Section("Card on file") {
+                        Text(card.label ?? "Saved, but it can't be used for a new booking").foregroundStyle(card.label == nil ? .brandMuted : .brandText)
+                        Button("Delete saved card", role: .destructive) { confirmCard = true }
+                            .disabled(removingCard)
+                            .confirmationDialog("Delete their saved card? You can't charge a late fee without one, even for appointments already booked.", isPresented: $confirmCard, titleVisibility: .visible) {
+                                Button("Delete card", role: .destructive) { Task { await removeCard() } }
+                                Button("Keep it", role: .cancel) {}
+                            }
+                    }
+                }
                 Section("Before every service") {
                     TextField("Allergies and skin conditions", text: $client.allergies, axis: .vertical)
                     TextField("Medications (retinoids, etc.)", text: $client.medications, axis: .vertical)
@@ -2712,7 +2741,10 @@ private struct ClientSheet: View {
                         .disabled(client.name.isEmpty || saving || !hasChanges)
                 }
             }
-            .task { if saved == nil { saved = client } }
+            .task {
+                if saved == nil { saved = client }
+                await loadCard()
+            }
             .onChange(of: hasChanges, initial: true) { _, now in unsaved = now }
             .interactiveDismissDisabled(hasChanges)
             .alert("Close without saving?", isPresented: $confirmClose) {
@@ -2750,6 +2782,11 @@ private struct ClientSheet: View {
                 Button("OK") {}
             } message: {
                 Text(fileProblem)
+            }
+            .alert("Card not deleted", isPresented: Binding(get: { !cardProblem.isEmpty }, set: { if !$0 { cardProblem = "" } })) {
+                Button("OK") {}
+            } message: {
+                Text(cardProblem)
             }
             .alert("Not deleted", isPresented: $deleteFailed) {
                 Button("OK") {}
@@ -4698,7 +4735,15 @@ private struct BlockEditor: View {
 }
 
 // Books someone yourself, from a DM, a text or in person
+// The card a client agreed you could use again. label is nil if there isn't one that works.
+private struct CardOnFile: Decodable {
+    let label: String?
+    let saved: Bool
+}
+
 private struct NewBookingSheet: View {
+    private enum CardChoice { case none, link, file }
+
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     let after: BookingItem? // the visit this one follows, for Book next visit
     let onAdded: @MainActor (String, Date) async -> Void
@@ -4721,7 +4766,9 @@ private struct NewBookingSheet: View {
     @State private var start: Date?
     @State private var anyTime = false
     @State private var tell = true
-    @State private var askCard = false
+    @State private var cardChoice = CardChoice.none
+    @State private var cardLabel: String? // like "Visa 4242", when they have one saved
+    @State private var cardProblem = false
     @State private var loadingTimes = false
     @State private var saving = false
     @State private var loadProblem = ""
@@ -4844,23 +4891,32 @@ private struct NewBookingSheet: View {
                     if anyTime { Text("Lets you book outside your hours or during blocked time. It still won't double book you.") }
                 }
                 Section {
-                    Picker("Card on file", selection: $askCard) {
-                        Text("Confirm without a card").tag(false)
-                        Text("Email a link to save a card").tag(true)
+                    Picker("Card on file", selection: $cardChoice) {
+                        if let cardLabel { Text("Use card on file (\(cardLabel))").tag(CardChoice.file) }
+                        Text("Confirm without a card").tag(CardChoice.none)
+                        Text("Email a link to save a card").tag(CardChoice.link)
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
+                    if cardProblem {
+                        Button("Their saved card didn't load. Try again") { Task { await loadCard() } }
+                    }
                 } header: {
                     Text("Card on file")
                 } footer: {
-                    Text(askCard
-                        ? "They're booked either way. Once they save a card, you can charge the 50% fee."
-                        : "You can't charge a fee if they don't show up. You can still email the link later from the booking's menu.")
+                    switch cardChoice {
+                    case .file: Text("Nothing is charged now. You can charge the 50% fee if they cancel late or don't show up.")
+                    case .link: Text("They're booked either way. Once they save a card, you can charge the 50% fee.")
+                    case .none: Text("You can't charge a fee if they don't show up. You can still email the link later from the booking's menu.")
+                    }
                 }
                 Section {
-                    Toggle("Send confirmation", isOn: $tell)
+                    Toggle("Send confirmation", isOn: cardChoice == .file ? .constant(true) : $tell)
+                        .disabled(cardChoice == .file)
                 } footer: {
-                    Text(tell
+                    Text(cardChoice == .file
+                        ? "This stays on when you use their saved card, because the email has the cancellation policy for this appointment."
+                        : tell
                         ? "Emails them if you added an email, and your shortcut texts them if you added a phone number."
                         : "They won't hear about it now. If you added an email, they still get a reminder the day before.")
                 }
@@ -4878,6 +4934,7 @@ private struct NewBookingSheet: View {
             .interactiveDismissDisabled(saving || !picked.isEmpty || !name.isEmpty)
             .task { await load() }
             .task(id: timesKey) { await loadTimes() }
+            .task(id: clientID) { await loadCard() }
             .onChange(of: clientID) { _, picked in
                 if picked != filledClient { Task { await fill(picked) } }
                 filledClient = ""
@@ -4941,6 +4998,23 @@ private struct NewBookingSheet: View {
         email = client.email
     }
 
+    // Picks their saved card for you when there is one.
+    private func loadCard() async {
+        let asked = clientID
+        cardLabel = nil
+        cardProblem = false
+        if cardChoice == .file { cardChoice = .none }
+        guard !asked.isEmpty else { return }
+        let result = await api("/admin/clients/\(asked)/card", "GET", nil)
+        guard asked == clientID, !Task.isCancelled else { return }
+        guard result.status == 200, let card = try? JSONDecoder().decode(CardOnFile.self, from: Data(result.body.utf8)) else {
+            cardProblem = true
+            return
+        }
+        cardLabel = card.label
+        if card.label != nil && cardChoice == .none { cardChoice = .file }
+    }
+
     private func loadTimes() async {
         start = nil
         slots = nil
@@ -4970,8 +5044,10 @@ private struct NewBookingSheet: View {
 
     private func save() async {
         dismissKeyboard()
-        if askCard && !hasEmail {
-            problem = "Add their email to send the card link, or pick Confirm without a card."
+        if cardChoice != .none && !hasEmail {
+            problem = cardChoice == .file
+                ? "Add their email so they get the cancellation policy, or pick Confirm without a card."
+                : "Add their email to send the card link, or pick Confirm without a card."
             return
         }
         saving = true
@@ -4983,7 +5059,7 @@ private struct NewBookingSheet: View {
         let result = await api("/admin/new-booking", "POST", [
             "id": id, "clientId": clientID, "name": name, "phone": phone, "email": email.trimmingCharacters(in: .whitespaces),
             "services": picked, "minutes": minutes, "start": time.ISO8601Format(), "anyTime": anyTime,
-            "tell": tell, "askCard": askCard
+            "tell": tell || cardChoice == .file, "askCard": cardChoice == .link, "useCard": cardChoice == .file
         ])
         guard (200...299).contains(result.status), let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else {
             problem = result.status == 0 ? "No answer. Tap Book again. It won't be added twice." : problemText(result.body)
