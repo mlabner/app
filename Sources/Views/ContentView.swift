@@ -3462,6 +3462,8 @@ private struct GiftCardsView: View {
         NavigationLink {
             GiftCardDetail(gift: gift, api: api) { changed in
                 if let index = gifts?.firstIndex(where: { $0.id == changed.id }) { gifts?[index] = changed }
+            } onDelete: {
+                gifts?.removeAll { $0.id == gift.id }
             }
         } label: {
             VStack(alignment: .leading, spacing: 4) {
@@ -3530,7 +3532,10 @@ private struct GiftCardDetail: View {
     @State var gift: GiftCard
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     let onChange: (GiftCard) -> Void
+    let onDelete: () -> Void
 
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmDelete = false
     @State private var amount = ""
     @State private var useID = UUID().uuidString // the same until it's saved, so trying again can't take it twice
     @State private var email = ""
@@ -3592,6 +3597,13 @@ private struct GiftCardDetail: View {
             } footer: {
                 Text("Turning it off stops it from being used. It doesn't refund it. Refund it from Money, and the gift card loses that amount.")
             }
+            if gift.leftCents == 0 {
+                Section {
+                    Button("Delete gift card", role: .destructive) { confirmDelete = true }.disabled(busy)
+                } footer: {
+                    Text("The payment stays in Stripe, but the list of when it was used is deleted for good.")
+                }
+            }
         }
         .scrollContentBackground(.hidden)
         .background(Color.brandBg.ignoresSafeArea())
@@ -3599,6 +3611,10 @@ private struct GiftCardDetail: View {
         .navigationTitle("Gift card")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { if email.isEmpty { email = gift.toEmail } }
+        .confirmationDialog("Delete this gift card? This can't be undone.", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) { Task { await delete() } }
+            Button("Cancel", role: .cancel) {}
+        }
         .confirmationDialog("Turn off this gift card?", isPresented: $confirmOff, titleVisibility: .visible) {
             Button("Turn off", role: .destructive) { Task { await change("off", ["off": true]) } }
             Button("Cancel", role: .cancel) {}
@@ -3633,6 +3649,19 @@ private struct GiftCardDetail: View {
         try? await Task.sleep(for: .seconds(0.4))
         message = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body)
         return false
+    }
+
+    private func delete() async {
+        busy = true
+        defer { busy = false }
+        let result = await api("/admin/gifts/\(gift.code)", "DELETE", nil)
+        if result.status == 200 {
+            onDelete()
+            dismiss()
+            return
+        }
+        try? await Task.sleep(for: .seconds(0.4))
+        message = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body)
     }
 
     private func use() async {
