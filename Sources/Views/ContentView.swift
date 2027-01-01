@@ -2960,6 +2960,7 @@ private struct SiteConfig: Decodable {
     let prices: [String: Double]
     let hidden: [String]
     var closed: Bool? // every service is off
+    var giftCards: Bool? // nil means they're for sale
     var added: [Added]
     var hours: String
     var announcement: String
@@ -2998,6 +2999,11 @@ private struct WebsiteEditor: View {
                     Text(current.closed == true
                         ? "Off hides every service on your website after you publish. Your switches below are saved for when you turn it back on."
                         : "Turn this off to hide every service at once.")
+                }
+                Section {
+                    Toggle("Sell gift cards", isOn: Binding(get: { site?.giftCards != false }, set: { site?.giftCards = $0 }))
+                } footer: {
+                    Text("Shows gift cards on your website. Ones already sold still work when this is off.")
                 }
                 Section("Prices (switch off to hide)") {
                     ForEach(current.services, id: \.name) { service in
@@ -3095,6 +3101,7 @@ private struct WebsiteEditor: View {
             "prices": changed,
             "hidden": Array(hidden),
             "closed": site.closed == true,
+            "giftCards": site.giftCards != false,
             "added": site.added.map { ["category": $0.category, "label": $0.label, "price": $0.price, "minutes": $0.minutes ?? 60] as [String: Any] },
             "hours": site.hours,
             "announcement": site.announcement,
@@ -3246,6 +3253,11 @@ private struct MoneyTab: View {
             ColumnLists {
                 Section {
                     OpenAppButton("Open dashboard", icon: "chart.bar", appName: "Stripe Dashboard", appID: "com.stripe.dashboard")
+                    NavigationLink {
+                        GiftCardsView(api: api)
+                    } label: {
+                        Label("Gift cards", systemImage: "giftcard")
+                    }
                 }
                 if !message.isEmpty {
                     Text(summary == nil ? "Money isn't loading. Details are in Settings." : "Couldn't refresh, so this may be out of date.")
@@ -3408,6 +3420,241 @@ private struct MoneyTab: View {
         } else {
             result = explain(reply, "Nothing was refunded.")
         }
+    }
+}
+
+// A gift card sold on your website
+private struct GiftCard: Decodable, Identifiable, Equatable {
+    struct Use: Decodable, Identifiable, Equatable { let id: String; let cents: Int; let at: String }
+    let code: String
+    let cents: Int
+    let leftCents: Int
+    let refundedCents: Int
+    let to: String
+    let toEmail: String
+    let from: String
+    let buyerEmail: String
+    let note: String
+    let createdAt: String
+    let sentAt: String? // nil when the email hasn't gone out
+    let off: Bool
+    let test: Bool // bought with Stripe's test card
+    let usable: Bool // false for test ones once you take real payments
+    let uses: [Use]
+
+    var id: String { code }
+    var active: Bool { usable && !off && leftCents > 0 }
+
+    func matches(_ search: String) -> Bool {
+        let plain = { (text: String) in text.uppercased().filter { $0.isLetter || $0.isNumber } }
+        let wanted = plain(search)
+        return wanted.isEmpty || [code, to, from, toEmail, buyerEmail].contains { plain($0).contains(wanted) }
+    }
+}
+
+private struct GiftCardsView: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var gifts: [GiftCard]?
+    @State private var failed = false
+    @State private var search = ""
+
+    private func row(_ gift: GiftCard) -> some View {
+        NavigationLink {
+            GiftCardDetail(gift: gift, api: api) { changed in
+                if let index = gifts?.firstIndex(where: { $0.id == changed.id }) { gifts?[index] = changed }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("For \(gift.to)").fontWeight(.semibold)
+                    Spacer()
+                    Text(money(gift.leftCents))
+                }
+                Text("\(gift.code)\(gift.test ? ", test" : "")\(gift.off ? ", turned off" : "")").font(.subheadline).foregroundStyle(.brandMuted)
+                if gift.sentAt == nil { Text("Not emailed yet").font(.subheadline).foregroundStyle(.brandPink) }
+            }
+        }
+    }
+
+    var body: some View {
+        List {
+            if failed {
+                Text(gifts == nil ? "Gift cards didn't load. Pull down to try again." : "Couldn't refresh, so this may be out of date.")
+                    .foregroundStyle(.brandPink)
+            }
+            if let gifts {
+                let found = gifts.filter { $0.matches(search) }
+                let active = found.filter(\.active), done = found.filter { !$0.active }
+                if gifts.isEmpty {
+                    Text("No gift cards yet. When someone buys one on your website, it shows here.").foregroundStyle(.brandMuted)
+                } else if found.isEmpty {
+                    Text("No gift card matches that.").foregroundStyle(.brandMuted)
+                }
+                if !active.isEmpty {
+                    Section {
+                        ForEach(active) { row($0) }
+                    } header: {
+                        Text("Money left: \(money(active.filter { !$0.test }.reduce(0) { $0 + $1.leftCents }))")
+                    } footer: {
+                        Text("This is money you've been paid for services you still owe.")
+                    }
+                }
+                if !done.isEmpty { Section("Used up or turned off") { ForEach(done) { row($0) } } }
+            } else if !failed {
+                Text("Loading gift cards...").foregroundStyle(.brandMuted)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.brandBg.ignoresSafeArea())
+        .searchable(text: $search, prompt: "Code, name or email")
+        .autocorrectionDisabled()
+        .navigationTitle("Gift cards")
+        .refreshable { await Task { await load() }.value }
+        .task { await load() }
+        .reloadOnReturn { await load() }
+    }
+
+    private func load() async {
+        struct Reply: Decodable { let gifts: [GiftCard] }
+        let result = await api("/admin/gifts", "GET", nil)
+        if result.status == 200, let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) {
+            gifts = reply.gifts
+            failed = false
+        } else if !Task.isCancelled {
+            failed = true
+        }
+    }
+}
+
+private struct GiftCardDetail: View {
+    @State var gift: GiftCard
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let onChange: (GiftCard) -> Void
+
+    @State private var amount = ""
+    @State private var useID = UUID().uuidString // the same until it's saved, so trying again can't take it twice
+    @State private var email = ""
+    @State private var busy = false
+    @State private var message = ""
+    @State private var confirmOff = false
+    @State private var undoing: GiftCard.Use?
+
+    private func day(_ text: String) -> String {
+        serverDate(text)?.formatted(date: .abbreviated, time: .omitted) ?? ""
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Left", value: money(gift.leftCents)).font(.title3.weight(.semibold))
+                LabeledContent("Code") { Text(gift.code).textSelection(.enabled) }
+                LabeledContent("Bought for", value: money(gift.cents))
+                if gift.refundedCents > 0 { LabeledContent("Refunded", value: money(gift.refundedCents)) }
+                LabeledContent("For", value: gift.to)
+                LabeledContent("From", value: gift.from)
+                LabeledContent("Bought", value: day(gift.createdAt))
+                if !gift.note.isEmpty { Text("\"\(gift.note)\"").foregroundStyle(.brandMuted) }
+            } footer: {
+                if gift.test {
+                    Text(gift.usable
+                        ? "Bought with Stripe's test card. You can practice with it, and it stops working when you start taking real payments."
+                        : "Bought with Stripe's test card, so it isn't real money and can't be used.")
+                }
+            }
+            if gift.active {
+                Section {
+                    TextField("Amount (USD)", text: $amount).keyboardType(.decimalPad)
+                    Button("Take off gift card") { Task { await use() } }
+                        .disabled(busy || (dollars(amount) ?? 0) <= 0)
+                } header: {
+                    Text("Use it")
+                } footer: {
+                    Text("Don't log this part as a payment. It was counted when the gift card was bought.")
+                }
+            }
+            if !gift.uses.isEmpty {
+                Section("Used (tap to undo)") {
+                    ForEach(gift.uses.reversed()) { use in
+                        Button { undoing = use } label: { LabeledContent(day(use.at), value: money(use.cents)) }
+                            .foregroundStyle(.brandText)
+                            .disabled(busy)
+                    }
+                }
+            }
+            Section {
+                TextField("Email", text: $email)
+                    .keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Send the gift card email again") { Task { await send() } }.disabled(busy || email.isEmpty)
+            } footer: {
+                Text(gift.test ? "Test gift cards only go to your own inbox." : gift.sentAt == nil ? "The email hasn't gone out yet." : "Fix the address here if it was typed wrong.")
+            }
+            Section {
+                Button(gift.off ? "Turn back on" : "Turn off", role: gift.off ? nil : .destructive) {
+                    if gift.off { Task { await change("off", ["off": false]) } } else { confirmOff = true }
+                }
+                .disabled(busy)
+            } footer: {
+                Text("Turning it off stops it from being used. It doesn't refund it. Refund it from Money, and the gift card loses that amount.")
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.brandBg.ignoresSafeArea())
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle("Gift card")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { if email.isEmpty { email = gift.toEmail } }
+        .confirmationDialog("Turn off this gift card?", isPresented: $confirmOff, titleVisibility: .visible) {
+            Button("Turn off", role: .destructive) { Task { await change("off", ["off": true]) } }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "Put \(money(undoing?.cents ?? 0)) back on the gift card?",
+            isPresented: Binding(get: { undoing != nil }, set: { if !$0 { undoing = nil } }),
+            titleVisibility: .visible,
+            presenting: undoing
+        ) { use in
+            Button("Put it back") { Task { await change("undo", ["id": use.id]) } }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Gift card", isPresented: Binding(get: { !message.isEmpty }, set: { if !$0 { message = "" } })) {
+            Button("OK") {}
+        } message: {
+            Text(message)
+        }
+    }
+
+    @discardableResult
+    private func change(_ action: String, _ body: [String: Any]) async -> Bool {
+        busy = true
+        defer { busy = false }
+        let result = await api("/admin/gifts/\(gift.code)/\(action)", "POST", body)
+        if result.status == 200, let changed = try? JSONDecoder().decode(GiftCard.self, from: Data(result.body.utf8)) {
+            gift = changed
+            onChange(changed)
+            return true
+        }
+        // Lets a question close first, or this message wouldn't show.
+        try? await Task.sleep(for: .seconds(0.4))
+        message = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body)
+        return false
+    }
+
+    private func use() async {
+        dismissKeyboard()
+        guard let value = dollars(amount), value > 0, value < 10_000 else { return }
+        let cents = Int((value * 100).rounded())
+        guard await change("use", ["id": useID, "cents": cents]) else { return }
+        useID = UUID().uuidString
+        amount = ""
+        message = "Took off \(money(cents)). There's \(money(gift.leftCents)) left."
+    }
+
+    private func send() async {
+        dismissKeyboard()
+        if await change("send", ["email": email]) { message = gift.test ? "Sent to your inbox." : "Sent to \(gift.toEmail)." }
     }
 }
 
