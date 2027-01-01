@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
 
+# One build at a time, so two quick pushes can't pick the same version number.
+concurrency:
+  group: build-ipa
+
 permissions:
   contents: write
 

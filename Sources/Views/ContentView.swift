@@ -2088,6 +2088,10 @@ private struct PunchSection: View {
             problem = "Add their phone number first."
             return
         }
+        guard client.noTexts != true else {
+            problem = "They asked you not to text them. You can change this under Contact."
+            return
+        }
         if state?.link == nil {
             guard await send("card") else { return }
         }
@@ -2259,7 +2263,7 @@ private enum ClientFilePDF {
             heading("Who handles your information")
             for line in [
                 "Cloudflare (cloudflare.com): storage of your bookings, your answers to the booking questions and this client file.",
-                "Resend (resend.com): the emails about your appointments.",
+                "Resend (resend.com): the emails about your appointments, including your phone number, and gift card emails.",
                 "Stripe (stripe.com): your name, email, the service booked and your saved card.",
                 "EpassCard (epasscard.com): your first name and visit count, only if you have a punch card."
             ] { write(line, body) }
@@ -3091,6 +3095,11 @@ private struct WebsiteEditor: View {
 
     private func publish() async {
         guard let site else { return }
+        // An empty price would quietly go back to the old one.
+        if let blank = site.services.first(where: { $0.price != nil && (dollars(prices[$0.name] ?? "") ?? 0) <= 0 }) {
+            withAnimation { result = "Add a price for \(blank.name)." }
+            return
+        }
         var changed: [String: Double] = [:]
         for service in site.services {
             if let value = dollars(prices[service.name] ?? ""), value != service.price {
@@ -3204,7 +3213,7 @@ private struct AddressSettings: View {
 
 private struct MoneySummary: Decodable {
     struct Payout: Decodable, Identifiable { let id: String; let cents: Int; let status: String; let date: Double }
-    struct Payment: Decodable, Identifiable { let id: String; let cents: Int; let refundedCents: Int; let date: Double; let label: String }
+    struct Payment: Decodable, Identifiable { let id: String; let cents: Int; let refundedCents: Int; let date: Double; let label: String; let giftLeftCents: Int? }
     struct Income: Decodable, Identifiable { let id: String; let cents: Int; let method: String; let note: String; let date: Double }
     let availableCents: Int
     let pendingCents: Int
@@ -3311,7 +3320,8 @@ private struct MoneyTab: View {
                     Section("Recent Stripe payments (tap to refund)") {
                         ForEach(s.payments) { p in
                             Button {
-                                refundAmount = String(format: "%.2f", Double(p.cents - p.refundedCents) / 100)
+                                // A gift card starts at what's left on it, because the rest was already used.
+                                refundAmount = String(format: "%.2f", Double(min(p.cents - p.refundedCents, p.giftLeftCents ?? .max)) / 100)
                                 refunding = p
                             } label: {
                                 LabeledContent("\(p.label), \(shortDate(p.date))") {
@@ -3347,7 +3357,11 @@ private struct MoneyTab: View {
                 Button("Refund", role: .destructive) { Task { await refund(p) } }
                 Button("Cancel", role: .cancel) {}
             } message: { p in
-                Text("\(p.label). Refunds can't be undone.")
+                if let left = p.giftLeftCents, left < p.cents - p.refundedCents {
+                    Text("\(p.label). Only \(money(left)) is left on it, and the rest was already used. Refunds can't be undone.")
+                } else {
+                    Text("\(p.label). Refunds can't be undone.")
+                }
             }
             .alert("Money", isPresented: Binding(get: { !result.isEmpty }, set: { if !$0 { result = "" } })) {
                 Button("OK") {}
@@ -3611,6 +3625,7 @@ private struct GiftCardDetail: View {
         .navigationTitle("Gift card")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { if email.isEmpty { email = gift.toEmail } }
+        .task { await refresh() } // also picks up refunds made on Stripe's website
         .confirmationDialog("Delete this gift card? This can't be undone.", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { Task { await delete() } }
             Button("Cancel", role: .cancel) {}
@@ -3668,10 +3683,27 @@ private struct GiftCardDetail: View {
         dismissKeyboard()
         guard let value = dollars(amount), value > 0, value < 10_000 else { return }
         let cents = Int((value * 100).rounded())
-        guard await change("use", ["id": useID, "cents": cents]) else { return }
+        if !(await change("use", ["id": useID, "cents": cents])) {
+            // No clear answer can still mean it worked, so look before they try again.
+            await refresh()
+            guard let done = gift.uses.first(where: { $0.id == useID }) else { return }
+            took(done.cents)
+            return
+        }
+        took(cents)
+    }
+
+    private func took(_ cents: Int) {
         useID = UUID().uuidString
         amount = ""
         message = "Took off \(money(cents)). There's \(money(gift.leftCents)) left."
+    }
+
+    private func refresh() async {
+        let result = await api("/admin/gifts/\(gift.code)", "GET", nil)
+        guard result.status == 200, let fresh = try? JSONDecoder().decode(GiftCard.self, from: Data(result.body.utf8)) else { return }
+        gift = fresh
+        onChange(fresh)
     }
 
     private func send() async {
@@ -4464,6 +4496,8 @@ private struct BlockEditor: View {
                 end = start.addingTimeInterval(3600)
             }
         }
+        // Late at night the end is after midnight, which would turn into two whole days.
+        .onChange(of: wholeDays) { _, on in if on && entry == nil { end = start } else if !on && end <= start { end = start.addingTimeInterval(3600) } }
         .onChange(of: start) { _, new in if end < new { end = wholeDays ? new : new.addingTimeInterval(3600) } }
         .alert("Time blocked", isPresented: $showBooked) {
             Button("OK") { dismiss() }
