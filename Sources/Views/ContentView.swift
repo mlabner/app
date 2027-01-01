@@ -2663,89 +2663,106 @@ private struct ClientSheet: View {
         }
     }
 
+    // In pieces, because the compiler gives up when it's all one screen.
+    @ViewBuilder private var contactSection: some View {
+        Section {
+            TextField("Name", text: $client.name)
+            TextField("Phone", text: $client.phone).keyboardType(.phonePad)
+            TextField("Email", text: $client.email)
+                .keyboardType(.emailAddress)
+                .textInputAutocapitalization(.never)
+            Toggle("Don't text", isOn: Binding(
+                get: { client.noTexts ?? false },
+                set: { client.noTexts = $0 || saved?.noTexts != nil ? $0 : nil }
+            ))
+            Toggle("Email when it's time to rebook", isOn: Binding(
+                get: { client.rebook ?? false },
+                set: { client.rebook = $0 || saved?.rebook != nil ? $0 : nil }
+            ))
+        } header: {
+            Text("Contact")
+        } footer: {
+            Text("Only turn on rebooking emails if they told you yes.")
+        }
+    }
+
+    @ViewBuilder private var serviceSections: some View {
+        if !isNew { CardSection(clientID: client.id, api: api) }
+        Section("Before every service") {
+            TextField("Allergies and skin conditions", text: $client.allergies, axis: .vertical)
+            TextField("Medications (retinoids, etc.)", text: $client.medications, axis: .vertical)
+            Toggle("Photos allowed", isOn: $client.photoPermission)
+        }
+        Section {
+            ForEach(client.consents ?? []) { consent in
+                NavigationLink {
+                    SignedConsentView(clientID: client.id, summary: consent, api: api)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(consent.title)
+                        Text("Signed \(signedDate(consent.signedAt))").font(.caption).foregroundStyle(.brandMuted)
+                    }
+                }
+            }
+            Button("Sign a consent form") { signing = ConsentRequest(id: client.id, forms: []) }
+                .disabled(isNew)
+        } header: {
+            Text("Consent forms")
+        } footer: {
+            if isNew { Text("Save this client first, then open them again to sign.") }
+        }
+    }
+
+    @ViewBuilder private var notesSections: some View {
+        if !isNew { PunchSection(client: client, api: api) }
+        Section("Lash map and peel notes") {
+            TextField("Curl, length, strength...", text: $client.serviceNotes, axis: .vertical)
+        }
+        Section("Visits") {
+            TextField("Notes from today", text: $newVisit, axis: .vertical)
+            ForEach(Array(client.visits.enumerated()), id: \.offset) { index, visit in
+                Text(visit)
+                    .swipeActions(allowsFullSwipe: false) {
+                        Button("Delete", role: .destructive) {
+                            client.visits.remove(at: index)
+                            saveVisits()
+                        }
+                        Button("Edit") {
+                            visitText = splitVisit(visit).note
+                            editingVisit = index
+                        }
+                        .tint(.gray)
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder private var fileSections: some View {
+        if !isNew {
+            Section {
+                Button(makingFile ? "Making the file..." : "Send file to client", systemImage: "square.and.arrow.up") {
+                    Task { await makeFile() }
+                }
+                .disabled(makingFile || hasChanges)
+            } footer: {
+                Text(hasChanges
+                    ? "Save your changes first."
+                    : "Makes a PDF of everything in this file, including your notes. You can read it before it goes anywhere.")
+            }
+        }
+        Button("Delete client", role: .destructive) { confirmDelete = true }
+            .confirmationDialog("Delete this client for good?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) { Task { deleteFailed = !(await delete(client)) } }
+            }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    TextField("Name", text: $client.name)
-                    TextField("Phone", text: $client.phone).keyboardType(.phonePad)
-                    TextField("Email", text: $client.email)
-                        .keyboardType(.emailAddress)
-                        .textInputAutocapitalization(.never)
-                    Toggle("Don't text", isOn: Binding(
-                        get: { client.noTexts ?? false },
-                        set: { client.noTexts = $0 || saved?.noTexts != nil ? $0 : nil }
-                    ))
-                    Toggle("Email when it's time to rebook", isOn: Binding(
-                        get: { client.rebook ?? false },
-                        set: { client.rebook = $0 || saved?.rebook != nil ? $0 : nil }
-                    ))
-                } header: {
-                    Text("Contact")
-                } footer: {
-                    Text("Only turn on rebooking emails if they told you yes.")
-                }
-                if !isNew { CardSection(clientID: client.id, api: api) }
-                Section("Before every service") {
-                    TextField("Allergies and skin conditions", text: $client.allergies, axis: .vertical)
-                    TextField("Medications (retinoids, etc.)", text: $client.medications, axis: .vertical)
-                    Toggle("Photos allowed", isOn: $client.photoPermission)
-                }
-                Section {
-                    ForEach(client.consents ?? []) { consent in
-                        NavigationLink {
-                            SignedConsentView(clientID: client.id, summary: consent, api: api)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(consent.title)
-                                Text("Signed \(signedDate(consent.signedAt))").font(.caption).foregroundStyle(.brandMuted)
-                            }
-                        }
-                    }
-                    Button("Sign a consent form") { signing = ConsentRequest(id: client.id, forms: []) }
-                        .disabled(isNew)
-                } header: {
-                    Text("Consent forms")
-                } footer: {
-                    if isNew { Text("Save this client first, then open them again to sign.") }
-                }
-                if !isNew { PunchSection(client: client, api: api) }
-                Section("Lash map and peel notes") {
-                    TextField("Curl, length, strength...", text: $client.serviceNotes, axis: .vertical)
-                }
-                Section("Visits") {
-                    TextField("Notes from today", text: $newVisit, axis: .vertical)
-                    ForEach(Array(client.visits.enumerated()), id: \.offset) { index, visit in
-                        Text(visit)
-                            .swipeActions(allowsFullSwipe: false) {
-                                Button("Delete", role: .destructive) {
-                                    client.visits.remove(at: index)
-                                    saveVisits()
-                                }
-                                Button("Edit") {
-                                    visitText = splitVisit(visit).note
-                                    editingVisit = index
-                                }
-                                .tint(.gray)
-                            }
-                    }
-                }
-                if !isNew {
-                    Section {
-                        Button(makingFile ? "Making the file..." : "Send file to client", systemImage: "square.and.arrow.up") {
-                            Task { await makeFile() }
-                        }
-                        .disabled(makingFile || hasChanges)
-                    } footer: {
-                        Text(hasChanges
-                            ? "Save your changes first."
-                            : "Makes a PDF of everything in this file, including your notes. You can read it before it goes anywhere.")
-                    }
-                }
-                Button("Delete client", role: .destructive) { confirmDelete = true }
-                    .confirmationDialog("Delete this client for good?", isPresented: $confirmDelete, titleVisibility: .visible) {
-                        Button("Delete", role: .destructive) { Task { deleteFailed = !(await delete(client)) } }
-                    }
+                contactSection
+                serviceSections
+                notesSections
+                fileSections
             }
             .disabled(saving)
             .navigationTitle(client.name.isEmpty ? "New client" : client.name)
