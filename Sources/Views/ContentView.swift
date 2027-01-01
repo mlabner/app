@@ -1436,6 +1436,7 @@ private struct Client: Codable, Identifiable, Equatable {
     var serviceNotes = ""
     var photoPermission = false
     var noTexts: Bool?
+    var rebook: Bool? // said yes to emails about their next visit
     var visits: [String] = []
     var consents: [ConsentSummary]?
 }
@@ -2172,6 +2173,83 @@ private struct PunchSettings: View {
     }
 }
 
+private struct RebookSettings: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    private struct Reply: Decodable {
+        let on: Bool
+        let mail: String
+        let days: [String: Int]
+    }
+
+    private let kinds = [("lashes", "Lash fills"), ("brows", "Brows and lash lifts"), ("facials", "Facials and peels"), ("waxing", "Waxing")]
+    @State private var on = false
+    @State private var mail = ""
+    @State private var days: [String: Int] = [:]
+    @State private var loaded = false
+    @State private var note = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Rebooking emails", isOn: $on)
+            } footer: {
+                Text("Emails clients when it's time to come back, if they said yes and haven't booked. While this is on, your booking form has an optional checkbox for it. For clients you add yourself, turn it on in their file.")
+            }
+            Section {
+                TextField("PO box, city, state, ZIP", text: $mail, axis: .vertical)
+            } header: {
+                Text("Mailing address")
+            } footer: {
+                Text("The law says promo emails need one. It shows at the bottom of each email, so use a PO box instead of your home.")
+            }
+            Section("When to send it") {
+                ForEach(kinds, id: \.0) { kind in
+                    Picker(kind.1, selection: Binding(get: { days[kind.0] ?? 0 }, set: { days[kind.0] = $0 })) {
+                        ForEach(Set([0, 14, 21, 28, 35, 42, 56, days[kind.0] ?? 0]).sorted(), id: \.self) {
+                            Text($0 == 0 ? "Never" : "After \($0 / 7) weeks").tag($0)
+                        }
+                    }
+                }
+            }
+            Section {
+                Button("Save") { Task { await save() } }.disabled(!loaded)
+                if !note.isEmpty { Text(note).foregroundStyle(.brandMuted) }
+            }
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .tint(.brandPink)
+        .navigationTitle("Rebooking emails")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+    }
+
+    private func show(_ body: String) -> Bool {
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: Data(body.utf8)) else { return false }
+        on = reply.on
+        mail = reply.mail
+        days = reply.days
+        loaded = true
+        return true
+    }
+
+    private func load() async {
+        guard !loaded else { return }
+        let result = await api("/admin/rebook", "GET", nil)
+        if !show(result.body) && !Task.isCancelled { note = "Not loading. Details are in Settings." }
+    }
+
+    private func save() async {
+        dismissKeyboard()
+        let result = await api("/admin/rebook", "PUT", ["on": on, "mail": mail, "days": days])
+        if result.status == 200 && show(result.body) {
+            note = "Saved"
+        } else {
+            note = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body)
+        }
+    }
+}
+
 private struct ClientSaveReply: Decodable {
     let client: Client?
 }
@@ -2255,6 +2333,7 @@ private enum ClientFilePDF {
             fact("Medications and strong skincare", client.medications)
             fact("Photos", client.photoPermission ? "Allowed" : "Not allowed")
             fact("Texts", client.noTexts == true ? "Asked for no texts" : "Allowed")
+            fact("Emails about your next visit", client.rebook == true ? "Said yes" : "Off")
             fact("Service notes", client.serviceNotes)
 
             heading("Visit notes")
@@ -2268,7 +2347,7 @@ private enum ClientFilePDF {
             heading("Who handles your information")
             for line in [
                 "Cloudflare (cloudflare.com): storage of your bookings, your answers to the booking questions and this client file.",
-                "Resend (resend.com): the emails about your appointments, and gift card emails.",
+                "Resend (resend.com): the emails about your appointments, gift card emails, and emails about your next visit if you said yes.",
                 "Stripe (stripe.com): your name, email, the service booked and your saved card.",
                 "EpassCard (epasscard.com): your first name and visit count, only if you have a punch card."
             ] { write(line, body) }
@@ -2539,7 +2618,7 @@ private struct ClientSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Contact") {
+                Section {
                     TextField("Name", text: $client.name)
                     TextField("Phone", text: $client.phone).keyboardType(.phonePad)
                     TextField("Email", text: $client.email)
@@ -2549,6 +2628,14 @@ private struct ClientSheet: View {
                         get: { client.noTexts ?? false },
                         set: { client.noTexts = $0 || saved?.noTexts != nil ? $0 : nil }
                     ))
+                    Toggle("Email when it's time to rebook", isOn: Binding(
+                        get: { client.rebook ?? false },
+                        set: { client.rebook = $0 || saved?.rebook != nil ? $0 : nil }
+                    ))
+                } header: {
+                    Text("Contact")
+                } footer: {
+                    Text("Only turn on rebooking emails if they told you yes.")
                 }
                 Section("Before every service") {
                     TextField("Allergies and skin conditions", text: $client.allergies, axis: .vertical)
@@ -2713,6 +2800,7 @@ private struct TodayTab: View {
     @State private var punching = false
     @State private var punchProblem = ""
     @State private var rewarding: BookingItem?
+    @State private var bookingNext: BookingItem?
 
     // No-shows leave this screen. They stay in Bookings, where you can undo it.
     private var today: [BookingItem] {
@@ -2833,6 +2921,8 @@ private struct TodayTab: View {
                                     punchRow(item, status)
                                 }
                             }
+                            Button("Book next visit", systemImage: "calendar.badge.plus") { bookingNext = item }
+                                .buttonStyle(.bordered)
                         }
                     }
                 }
@@ -2867,6 +2957,9 @@ private struct TodayTab: View {
             }
             .fullScreenCover(item: $signing) { request in
                 ConsentSigningView(request: request, api: api) { _, _ in Task { await load() } }
+            }
+            .sheet(item: $bookingNext) { item in
+                NewBookingSheet(api: api, day: Date(), after: item) { _, _ in await refresh() }
             }
         }
     }
@@ -3889,6 +3982,7 @@ private struct ScheduleSection: View {
     let refresh: @MainActor () async -> Void
 
     @State private var adding = false
+    @State private var bookingNext: BookingItem?
     @State private var needsEmail: BookingItem?
     @State private var cardEmail = ""
     @State private var cardNote = ""
@@ -4010,8 +4104,9 @@ private struct ScheduleSection: View {
             TimelineView(.everyMinute) { _ in
                 let started = item.startTime <= Date()
                 let noShow = item.absent == true && item.email != nil
-                if !started || noShow {
+                if !started || noShow || item.pending != true {
                     Menu {
+                        if item.pending != true { Button("Book next visit") { bookingNext = item } }
                         if !started {
                             if item.pending == true {
                                 Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
@@ -4109,6 +4204,13 @@ private struct ScheduleSection: View {
         }
         .sheet(isPresented: $adding) {
             NewBookingSheet(api: api, day: max(day, Date())) { uid, start in
+                day = start
+                await refresh()
+                selectedUID = uid
+            }
+        }
+        .sheet(item: $bookingNext) { item in
+            NewBookingSheet(api: api, day: Date(), after: item) { uid, start in
                 day = start
                 await refresh()
                 selectedUID = uid
@@ -4598,6 +4700,7 @@ private struct BlockEditor: View {
 // Books someone yourself, from a DM, a text or in person
 private struct NewBookingSheet: View {
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+    let after: BookingItem? // the visit this one follows, for Book next visit
     let onAdded: @MainActor (String, Date) async -> Void
 
     private struct Service: Decodable { let name: String; let price: Double? }
@@ -4623,12 +4726,14 @@ private struct NewBookingSheet: View {
     @State private var saving = false
     @State private var loadProblem = ""
     @State private var problem = ""
+    @State private var filledClient = "" // already filled in by Book next visit
 
     init(
         api: @escaping @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String), day: Date,
-        onAdded: @escaping @MainActor (String, Date) async -> Void
+        after: BookingItem? = nil, onAdded: @escaping @MainActor (String, Date) async -> Void
     ) {
         self.api = api
+        self.after = after
         self.onAdded = onAdded
         _day = State(initialValue: day)
     }
@@ -4636,6 +4741,24 @@ private struct NewBookingSheet: View {
     private var hasEmail: Bool { !email.trimmingCharacters(in: .whitespaces).isEmpty }
     private var ready: Bool {
         !name.trimmingCharacters(in: .whitespaces).isEmpty && !picked.isEmpty && minutes > 0 && (anyTime || start != nil)
+    }
+
+    // The same weekday and time, this many weeks after their visit. An old visit counts from today.
+    private func weeksOut(_ weeks: Int) -> Date {
+        let calendar = Calendar.current
+        let visit = after?.startTime ?? Date()
+        if let date = calendar.date(byAdding: .day, value: weeks * 7, to: visit), date > Date() { return date }
+        let time = calendar.dateComponents([.hour, .minute], from: visit)
+        let today = calendar.date(bySettingHour: time.hour ?? 9, minute: time.minute ?? 0, second: 0, of: Date()) ?? Date()
+        return calendar.date(byAdding: .day, value: weeks * 7, to: today) ?? today
+    }
+
+    // 0 when the date was picked by hand
+    private var weeks: Binding<Int> {
+        Binding(
+            get: { [2, 3, 4, 6].first { isoDay(weeksOut($0)) == isoDay(day) } ?? 0 },
+            set: { day = weeksOut($0) }
+        )
     }
 
     // Changes whenever the open times need to be looked up again
@@ -4689,6 +4812,12 @@ private struct NewBookingSheet: View {
                     }
                 }
                 Section {
+                    if after != nil {
+                        Picker("Weeks from their visit", selection: weeks) {
+                            ForEach([2, 3, 4, 6], id: \.self) { Text("\($0) weeks").tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                    }
                     DatePicker("Date", selection: $day, in: Calendar.current.startOfDay(for: Date())..., displayedComponents: .date)
                     Toggle("Any time", isOn: $anyTime)
                     if anyTime {
@@ -4737,7 +4866,7 @@ private struct NewBookingSheet: View {
                 }
             }
             .scrollDismissesKeyboard(.interactively)
-            .navigationTitle("Add a booking")
+            .navigationTitle(after == nil ? "Add a booking" : "Book next visit")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
@@ -4749,7 +4878,10 @@ private struct NewBookingSheet: View {
             .interactiveDismissDisabled(saving || !picked.isEmpty || !name.isEmpty)
             .task { await load() }
             .task(id: timesKey) { await loadTimes() }
-            .onChange(of: clientID) { _, picked in Task { await fill(picked) } }
+            .onChange(of: clientID) { _, picked in
+                if picked != filledClient { Task { await fill(picked) } }
+                filledClient = ""
+            }
             .alert("Not booked", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
                 Button("OK") {}
             } message: {
@@ -4772,6 +4904,27 @@ private struct NewBookingSheet: View {
         } else if !Task.isCancelled {
             loadProblem = "Your services didn't load."
         }
+        if let after { await fillNext(after) }
+    }
+
+    // The same client and services as the visit they just had, with a fill after a full set
+    private func fillNext(_ visit: BookingItem) async {
+        struct Next: Decodable { let clientId: String; let name: String; let email: String; let phone: String; let services: [String]; let weeks: Int }
+        guard picked.isEmpty, name.isEmpty else { return } // Try again keeps what you changed
+        let result = await api("/admin/bookings/\(visit.uid)/next", "GET", nil)
+        guard result.status == 200, let next = try? JSONDecoder().decode(Next.self, from: Data(result.body.utf8)) else {
+            if !Task.isCancelled { loadProblem = result.status == 0 ? "Their details didn't load." : problemText(result.body) }
+            return
+        }
+        if clients.contains(where: { $0.id == next.clientId }) {
+            filledClient = next.clientId
+            clientID = next.clientId
+        }
+        name = next.name
+        phone = next.phone
+        email = next.email
+        day = weeksOut(next.weeks)
+        picked = next.services
     }
 
     // Fills in what's saved for the client you picked
@@ -4808,6 +4961,11 @@ private struct NewBookingSheet: View {
         guard result.status == 200, let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else { return }
         if !ownLength { minutes = reply.minutes }
         slots = reply.slots.compactMap(serverDate)
+        // Their usual time, if it's open
+        if let after {
+            let usual = Calendar.current.dateComponents([.hour, .minute], from: after.startTime)
+            start = slots?.first { Calendar.current.dateComponents([.hour, .minute], from: $0) == usual }
+        }
     }
 
     private func save() async {
@@ -6444,6 +6602,14 @@ private struct OpsTab: View {
                         AddressSettings(api: api)
                     } label: {
                         Label("Address and texts", systemImage: "mappin.and.ellipse")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .brandGlassRow()
+                    }
+                    NavigationLink {
+                        RebookSettings(api: api)
+                    } label: {
+                        Label("Rebooking emails", systemImage: "envelope")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding()
                             .brandGlassRow()
