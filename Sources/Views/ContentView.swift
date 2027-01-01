@@ -3438,8 +3438,7 @@ private struct GiftCard: Decodable, Identifiable, Equatable {
     let createdAt: String
     let sentAt: String? // nil when the email hasn't gone out
     let off: Bool
-    let test: Bool // bought with Stripe's test card
-    let usable: Bool // false for test ones once you take real payments
+    let usable: Bool
     let uses: [Use]
 
     var id: String { code }
@@ -3471,7 +3470,7 @@ private struct GiftCardsView: View {
                     Spacer()
                     Text(money(gift.leftCents))
                 }
-                Text("\(gift.code)\(gift.test ? ", test" : "")\(gift.off ? ", turned off" : "")").font(.subheadline).foregroundStyle(.brandMuted)
+                Text("\(gift.code)\(gift.off ? ", turned off" : "")").font(.subheadline).foregroundStyle(.brandMuted)
                 if gift.sentAt == nil { Text("Not emailed yet").font(.subheadline).foregroundStyle(.brandPink) }
             }
         }
@@ -3495,7 +3494,7 @@ private struct GiftCardsView: View {
                     Section {
                         ForEach(active) { row($0) }
                     } header: {
-                        Text("Money left: \(money(active.filter { !$0.test }.reduce(0) { $0 + $1.leftCents }))")
+                        Text("Money left: \(money(active.reduce(0) { $0 + $1.leftCents }))")
                     } footer: {
                         Text("This is money you've been paid for services you still owe.")
                     }
@@ -3555,12 +3554,6 @@ private struct GiftCardDetail: View {
                 LabeledContent("From", value: gift.from)
                 LabeledContent("Bought", value: day(gift.createdAt))
                 if !gift.note.isEmpty { Text("\"\(gift.note)\"").foregroundStyle(.brandMuted) }
-            } footer: {
-                if gift.test {
-                    Text(gift.usable
-                        ? "Bought with Stripe's test card. You can practice with it, and it stops working when you start taking real payments."
-                        : "Bought with Stripe's test card, so it isn't real money and can't be used.")
-                }
             }
             if gift.active {
                 Section {
@@ -3589,7 +3582,7 @@ private struct GiftCardDetail: View {
                     .autocorrectionDisabled()
                 Button("Send the gift card email again") { Task { await send() } }.disabled(busy || email.isEmpty)
             } footer: {
-                Text(gift.test ? "Test gift cards only go to your own inbox." : gift.sentAt == nil ? "The email hasn't gone out yet." : "Fix the address here if it was typed wrong.")
+                Text(gift.sentAt == nil ? "The email hasn't gone out yet." : "Fix the address here if it was typed wrong.")
             }
             Section {
                 Button(gift.off ? "Turn back on" : "Turn off", role: gift.off ? nil : .destructive) {
@@ -3654,7 +3647,7 @@ private struct GiftCardDetail: View {
 
     private func send() async {
         dismissKeyboard()
-        if await change("send", ["email": email]) { message = gift.test ? "Sent to your inbox." : "Sent to \(gift.toEmail)." }
+        if await change("send", ["email": email]) { message = "Sent to \(gift.toEmail)." }
     }
 }
 
