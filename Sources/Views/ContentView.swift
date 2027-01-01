@@ -2579,6 +2579,7 @@ private struct ClientSheet: View {
     @Binding var unsaved: Bool
 
     @State private var newVisit = ""
+    @State private var noteTried = (text: "", line: "")
     @State private var saved: Client?
     @State private var signing: ConsentRequest?
     @State private var editingVisit: Int?
@@ -2647,7 +2648,11 @@ private struct ClientSheet: View {
         defer { saving = false }
         var updated = client
         if !newVisit.isEmpty {
-            updated.visits.insert("\(Date().formatted(date: .abbreviated, time: .shortened)): \(newVisit)", at: 0)
+            // The same note keeps its time if you have to save again, so it's never added twice.
+            if noteTried.text != newVisit {
+                noteTried = (newVisit, "\(Date().formatted(date: .abbreviated, time: .shortened)): \(newVisit)")
+            }
+            updated.visits.insert(noteTried.line, at: 0)
         }
         guard let latest = await save(updated, isNew ? nil : saved) else {
             failed = true
@@ -2658,6 +2663,7 @@ private struct ClientSheet: View {
             client = latest
             saved = latest
             newVisit = ""
+            noteTried = ("", "")
         } else {
             close()
         }
@@ -3140,6 +3146,7 @@ private struct WebsiteEditor: View {
 
     @State private var site: SiteConfig?
     @State private var prices: [String: String] = [:]
+    @State private var opened: [String: Any]?
     @State private var hidden: Set<String> = []
     @State private var category = "lashes"
     @State private var name = ""
@@ -3255,22 +3262,18 @@ private struct WebsiteEditor: View {
                 prices[service.name] = value.formatted(.number.grouping(.never))
             }
         }
+        opened = settings(loaded)
     }
 
-    private func publish() async {
-        guard let site else { return }
-        // An empty price would quietly go back to the old one.
-        if let blank = site.services.first(where: { $0.price != nil && (dollars(prices[$0.name] ?? "") ?? 0) <= 0 }) {
-            withAnimation { result = "Add a price for \(blank.name)." }
-            return
-        }
+    // Everything on this screen, the way the website saves it
+    private func settings(_ site: SiteConfig) -> [String: Any] {
         var changed: [String: Double] = [:]
         for service in site.services {
             if let value = dollars(prices[service.name] ?? ""), value != service.price {
                 changed[service.name] = value
             }
         }
-        let body: [String: Any] = [
+        return [
             "prices": changed,
             "hidden": Array(hidden),
             "closed": site.closed == true,
@@ -3280,6 +3283,19 @@ private struct WebsiteEditor: View {
             "announcement": site.announcement,
             "announcementTitle": site.announcementTitle ?? ""
         ]
+    }
+
+    private func publish() async {
+        guard let site else { return }
+        // An empty price would quietly go back to the old one.
+        if let blank = site.services.first(where: { $0.price != nil && (dollars(prices[$0.name] ?? "") ?? 0) <= 0 }) {
+            withAnimation { result = "Add a price for \(blank.name)." }
+            return
+        }
+        var body = settings(site)
+        let sent = body
+        // What was here when this opened, so changes from your other device stay.
+        if let opened { body["base"] = opened }
         let reply = await api("/admin/site", "PUT", body)
         publishCount += 1
         let thisPublish = publishCount
@@ -3288,6 +3304,7 @@ private struct WebsiteEditor: View {
             withAnimation { result = "Not published. Check Settings." }
             return
         }
+        opened = sent
         withAnimation { result = "Published" }
         try? await Task.sleep(for: .seconds(3))
         if thisPublish == publishCount {
@@ -4413,7 +4430,7 @@ private struct CalendarSettings: View {
                 Section {
                     ForEach(weekdays, id: \.0) { day in
                         NavigationLink {
-                            DayHours(day: day.0, name: day.1, hours: state.settings.hours) { await save(["hours": $0]) }
+                            DayHours(day: day.0, name: day.1, hours: state.settings.hours) { await save(["days": $0]) }
                         } label: {
                             LabeledContent(day.1, value: hoursText(state.settings.hours[day.0]))
                         }
@@ -4665,7 +4682,7 @@ private struct DayHours: View {
     private func done() async {
         saving = true
         defer { saving = false }
-        var changed = hours
+        var changed: [String: [[String]]] = [:] // only these days, so it can't undo a change from your other device
         let mine = windows.map { [clockText($0.open), clockText($0.close)] }
         for (short, _) in weekdays where short == day || (weekdaysToo && short != "Sat" && short != "Sun") { changed[short] = mine }
         if let wrong = await save(changed) { problem = wrong } else { dismiss() }
@@ -5089,11 +5106,14 @@ private struct NewBookingSheet: View {
         let exact = Date(timeIntervalSince1970: (day.timeIntervalSince1970 / 60).rounded(.down) * 60)
         guard let time = anyTime ? exact : start else { return }
         struct Reply: Decodable { let uid: String }
-        let result = await api("/admin/new-booking", "POST", [
+        var body: [String: Any] = [
             "id": id, "clientId": clientID, "name": name, "phone": phone, "email": email.trimmingCharacters(in: .whitespaces),
-            "services": picked, "minutes": minutes, "start": time.ISO8601Format(), "anyTime": anyTime,
+            "services": picked, "start": time.ISO8601Format(), "anyTime": anyTime,
             "tell": tell || cardChoice == .file, "askCard": cardChoice == .link, "useCard": cardChoice == .file
-        ])
+        ]
+        // Only a length you set yourself. The website works out the rest, in case the one on screen is out of date.
+        if ownLength { body["minutes"] = minutes }
+        let result = await api("/admin/new-booking", "POST", body)
         guard (200...299).contains(result.status), let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else {
             problem = result.status == 0 ? "No answer. Tap Book again. It won't be added twice." : problemText(result.body)
             return
