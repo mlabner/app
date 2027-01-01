@@ -43,19 +43,23 @@ struct BookingItem: Identifiable, Decodable {
     let canceledAt: Date? // only for late cancellations
     let feeCharged: Bool?
     let cancelReason: String?
+    let needsCard: Bool? // confirmed, but there's no card on file
+    let cardAsked: Bool? // they were asked to save one
 
     var id: String { uid }
     var services: String { service ?? title }
 
     enum CodingKeys: String, CodingKey {
         case uid, title, service, clientName, startTime, priceCents, email, absent, pending
-        case canceledAt, feeCharged, cancelReason
+        case canceledAt, feeCharged, cancelReason, needsCard, cardAsked
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         uid = try c.decode(String.self, forKey: .uid)
         pending = try c.decodeIfPresent(Bool.self, forKey: .pending)
+        needsCard = try c.decodeIfPresent(Bool.self, forKey: .needsCard)
+        cardAsked = try c.decodeIfPresent(Bool.self, forKey: .cardAsked)
         email = try c.decodeIfPresent(String.self, forKey: .email)
         absent = try c.decodeIfPresent(Bool.self, forKey: .absent)
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Appointment"
@@ -3885,6 +3889,9 @@ private struct ScheduleSection: View {
     let refresh: @MainActor () async -> Void
 
     @State private var adding = false
+    @State private var needsEmail: BookingItem?
+    @State private var cardEmail = ""
+    @State private var cardNote = ""
     @State private var day = Date()
     @State private var showWeek = false
     @State private var moving: BookingItem?
@@ -3957,6 +3964,20 @@ private struct ScheduleSection: View {
         if !(await openMessages(phone: reply.phone, message: reply.message)) { textProblem = "Couldn't open Messages." }
     }
 
+    // Emails them a link to save a card. They stay booked either way.
+    private func sendCardLink(_ item: BookingItem, email: String) async {
+        struct Reply: Decodable { let email: String }
+        let result = await api(path(item, "ask-card"), "POST", ["email": email.trimmingCharacters(in: .whitespaces)])
+        // Lets the email question close first, or this message wouldn't show.
+        try? await Task.sleep(for: .seconds(0.4))
+        guard result.status == 200, let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else {
+            cardNote = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body)
+            return
+        }
+        cardNote = "The link to save a card is on its way to \(reply.email)."
+        await refresh()
+    }
+
     private func loadTimeOff() async {
         if let entries = await BlockedTime.load(api) { timeOff = entries }
     }
@@ -3974,6 +3995,8 @@ private struct ScheduleSection: View {
                         .font(.caption).foregroundStyle(.brandMuted)
                     if item.pending == true {
                         Text("Not confirmed, waiting for a card").font(.caption).foregroundStyle(.brandPink)
+                    } else if item.needsCard == true {
+                        Text(item.cardAsked == true ? "Confirmed, card not saved yet" : "Confirmed, no card on file").font(.caption).foregroundStyle(.brandMuted)
                     }
                 }
                 .padding([.leading, .vertical])
@@ -3994,6 +4017,16 @@ private struct ScheduleSection: View {
                                 Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
                             } else {
                                 Button("Text address") { Task { await textAddress(item) } }
+                                if item.needsCard == true {
+                                    Button(item.cardAsked == true ? "Email card link again" : "Email a link to save a card") {
+                                        if (item.email ?? "").isEmpty {
+                                            cardEmail = ""
+                                            needsEmail = item
+                                        } else {
+                                            Task { await sendCardLink(item, email: "") }
+                                        }
+                                    }
+                                }
                             }
                             Button("Reschedule") { moving = item }
                         }
@@ -4042,6 +4075,22 @@ private struct ScheduleSection: View {
         }
         .tint(.brandPink)
         .task { await loadTimeOff() }
+        .alert("What's their email?", isPresented: Binding(get: { needsEmail != nil }, set: { if !$0 { needsEmail = nil } }), presenting: needsEmail) { item in
+            TextField("Email", text: $cardEmail)
+                .keyboardType(.emailAddress)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Send") {
+                let typed = cardEmail
+                Task { await sendCardLink(item, email: typed) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Card link", isPresented: Binding(get: { !cardNote.isEmpty }, set: { if !$0 { cardNote = "" } })) {
+            Button("OK") {}
+        } message: {
+            Text(cardNote)
+        }
         .alert("Can't text the address", isPresented: Binding(get: { !textProblem.isEmpty }, set: { if !$0 { textProblem = "" } })) {
             Button("OK") {}
         } message: {
@@ -4569,7 +4618,7 @@ private struct NewBookingSheet: View {
     @State private var start: Date?
     @State private var anyTime = false
     @State private var tell = true
-    @State private var askCard = true
+    @State private var askCard = false
     @State private var loadingTimes = false
     @State private var saving = false
     @State private var loadProblem = ""
@@ -4666,12 +4715,24 @@ private struct NewBookingSheet: View {
                     if anyTime { Text("Lets you book outside your hours or during blocked time. It still won't double book you.") }
                 }
                 Section {
+                    Picker("Card on file", selection: $askCard) {
+                        Text("Confirm without a card").tag(false)
+                        Text("Email a link to save a card").tag(true)
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                } header: {
+                    Text("Card on file")
+                } footer: {
+                    Text(askCard
+                        ? "They're booked either way. Once they save a card, you can charge the 50% fee."
+                        : "You can't charge a fee if they don't show up. You can still email the link later from the booking's menu.")
+                }
+                Section {
                     Toggle("Send confirmation", isOn: $tell)
-                    Toggle("Ask for a card on file", isOn: Binding(get: { askCard && tell && hasEmail }, set: { askCard = $0 }))
-                        .disabled(!tell || !hasEmail)
                 } footer: {
                     Text(tell
-                        ? "Emails them if you added an email, and your shortcut texts them if you added a phone number. You can only charge the 50% fee if they save a card."
+                        ? "Emails them if you added an email, and your shortcut texts them if you added a phone number."
                         : "They won't hear about it now. If you added an email, they still get a reminder the day before.")
                 }
             }
@@ -4751,6 +4812,10 @@ private struct NewBookingSheet: View {
 
     private func save() async {
         dismissKeyboard()
+        if askCard && !hasEmail {
+            problem = "Add their email to send the card link, or pick Confirm without a card."
+            return
+        }
         saving = true
         defer { saving = false }
         // Any time is to the minute, without leftover seconds.
@@ -4760,7 +4825,7 @@ private struct NewBookingSheet: View {
         let result = await api("/admin/new-booking", "POST", [
             "id": id, "clientId": clientID, "name": name, "phone": phone, "email": email.trimmingCharacters(in: .whitespaces),
             "services": picked, "minutes": minutes, "start": time.ISO8601Format(), "anyTime": anyTime,
-            "tell": tell, "askCard": askCard && tell && hasEmail
+            "tell": tell, "askCard": askCard
         ])
         guard (200...299).contains(result.status), let reply = try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8)) else {
             problem = result.status == 0 ? "No answer. Tap Book again. It won't be added twice." : problemText(result.body)
