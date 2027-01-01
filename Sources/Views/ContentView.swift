@@ -2521,6 +2521,54 @@ private struct ClientFileEmail: UIViewControllerRepresentable {
     }
 }
 
+// Their saved card, in the client file
+private struct CardSection: View {
+    let clientID: String
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    @State private var card: CardOnFile?
+    @State private var confirming = false
+    @State private var removing = false
+    @State private var problem = ""
+
+    var body: some View {
+        Section {
+            if let card, card.saved {
+                LabeledContent("Card on file", value: card.label ?? "Can't be used again")
+                Button("Delete saved card", role: .destructive) { confirming = true }
+                    .disabled(removing)
+                    .confirmationDialog("Delete their saved card? You can't charge a late fee without one, even for appointments already booked.", isPresented: $confirming, titleVisibility: .visible) {
+                        Button("Delete card", role: .destructive) { Task { await remove() } }
+                        Button("Keep it", role: .cancel) {}
+                    }
+                if !problem.isEmpty { Text(problem).foregroundStyle(.brandPink) }
+            } else {
+                Text(card == nil ? (problem.isEmpty ? "Checking for a saved card..." : problem) : "No card saved")
+                    .foregroundStyle(.brandMuted)
+            }
+        }
+        .task(id: clientID) { await load() }
+    }
+
+    private func load() async {
+        let result = await api("/admin/clients/\(clientID)/card", "GET", nil)
+        if result.status == 200, let fresh = try? JSONDecoder().decode(CardOnFile.self, from: Data(result.body.utf8)) {
+            card = fresh
+        } else if !Task.isCancelled && card == nil {
+            problem = "Their saved card didn't load."
+        }
+    }
+
+    private func remove() async {
+        removing = true
+        defer { removing = false }
+        problem = ""
+        let result = await api("/admin/clients/\(clientID)/card", "DELETE", nil)
+        if result.status != 200 { problem = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body) }
+        await load()
+    }
+}
+
 private struct ClientSheet: View {
     @State var client: Client
     let isNew: Bool
@@ -2543,10 +2591,6 @@ private struct ClientSheet: View {
     @State private var makingFile = false
     @State private var clientFile: ClientFile?
     @State private var fileProblem = ""
-    @State private var card: CardOnFile?
-    @State private var confirmCard = false
-    @State private var removingCard = false
-    @State private var cardProblem = ""
 
     private var hasChanges: Bool {
         !newVisit.isEmpty || (saved != nil && saved != client)
@@ -2565,20 +2609,6 @@ private struct ClientSheet: View {
         Task {
             if await save(updated, saved) != nil { saved = updated } else { failed = true }
         }
-    }
-
-    private func loadCard() async {
-        guard !isNew else { return }
-        let result = await api("/admin/clients/\(client.id)/card", "GET", nil)
-        if let fresh = try? JSONDecoder().decode(CardOnFile.self, from: Data(result.body.utf8)) { card = fresh }
-    }
-
-    private func removeCard() async {
-        removingCard = true
-        defer { removingCard = false }
-        let result = await api("/admin/clients/\(client.id)/card", "DELETE", nil)
-        if result.status != 200 { cardProblem = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body) }
-        await loadCard()
     }
 
     // Gets every signed form and the punch card first. If one doesn't load there's no file,
@@ -2655,17 +2685,7 @@ private struct ClientSheet: View {
                 } footer: {
                     Text("Only turn on rebooking emails if they told you yes.")
                 }
-                if let card, card.saved {
-                    Section("Card on file") {
-                        Text(card.label ?? "Saved, but it can't be used for a new booking").foregroundStyle(card.label == nil ? .brandMuted : .brandText)
-                        Button("Delete saved card", role: .destructive) { confirmCard = true }
-                            .disabled(removingCard)
-                            .confirmationDialog("Delete their saved card? You can't charge a late fee without one, even for appointments already booked.", isPresented: $confirmCard, titleVisibility: .visible) {
-                                Button("Delete card", role: .destructive) { Task { await removeCard() } }
-                                Button("Keep it", role: .cancel) {}
-                            }
-                    }
-                }
+                if !isNew { CardSection(clientID: client.id, api: api) }
                 Section("Before every service") {
                     TextField("Allergies and skin conditions", text: $client.allergies, axis: .vertical)
                     TextField("Medications (retinoids, etc.)", text: $client.medications, axis: .vertical)
@@ -2741,10 +2761,7 @@ private struct ClientSheet: View {
                         .disabled(client.name.isEmpty || saving || !hasChanges)
                 }
             }
-            .task {
-                if saved == nil { saved = client }
-                await loadCard()
-            }
+            .task { if saved == nil { saved = client } }
             .onChange(of: hasChanges, initial: true) { _, now in unsaved = now }
             .interactiveDismissDisabled(hasChanges)
             .alert("Close without saving?", isPresented: $confirmClose) {
@@ -2782,11 +2799,6 @@ private struct ClientSheet: View {
                 Button("OK") {}
             } message: {
                 Text(fileProblem)
-            }
-            .alert("Card not deleted", isPresented: Binding(get: { !cardProblem.isEmpty }, set: { if !$0 { cardProblem = "" } })) {
-                Button("OK") {}
-            } message: {
-                Text(cardProblem)
             }
             .alert("Not deleted", isPresented: $deleteFailed) {
                 Button("OK") {}
@@ -4808,6 +4820,39 @@ private struct NewBookingSheet: View {
         )
     }
 
+    @ViewBuilder private var cardAndConfirmation: some View {
+        Section {
+            Picker("Card on file", selection: $cardChoice) {
+                if let cardLabel { Text("Use card on file (\(cardLabel))").tag(CardChoice.file) }
+                Text("Confirm without a card").tag(CardChoice.none)
+                Text("Email a link to save a card").tag(CardChoice.link)
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            if cardProblem {
+                Button("Their saved card didn't load. Try again") { Task { await loadCard() } }
+            }
+        } header: {
+            Text("Card on file")
+        } footer: {
+            switch cardChoice {
+            case .file: Text("Nothing is charged now. You can charge the 50% fee if they cancel late or don't show up.")
+            case .link: Text("They're booked either way. Once they save a card, you can charge the 50% fee.")
+            case .none: Text("You can't charge a fee if they don't show up. You can still email the link later from the booking's menu.")
+            }
+        }
+        Section {
+            Toggle("Send confirmation", isOn: cardChoice == .file ? .constant(true) : $tell)
+                .disabled(cardChoice == .file)
+        } footer: {
+            Text(cardChoice == .file
+                ? "This stays on when you use their saved card, because the email has the cancellation policy for this appointment."
+                : tell
+                ? "Emails them if you added an email, and your shortcut texts them if you added a phone number."
+                : "They won't hear about it now. If you added an email, they still get a reminder the day before.")
+        }
+    }
+
     // Changes whenever the open times need to be looked up again
     private var timesKey: String { "\(isoDay(day))|\(picked.joined(separator: "|"))|\(ownLength ? minutes : 0)" }
 
@@ -4890,36 +4935,7 @@ private struct NewBookingSheet: View {
                 } footer: {
                     if anyTime { Text("Lets you book outside your hours or during blocked time. It still won't double book you.") }
                 }
-                Section {
-                    Picker("Card on file", selection: $cardChoice) {
-                        if let cardLabel { Text("Use card on file (\(cardLabel))").tag(CardChoice.file) }
-                        Text("Confirm without a card").tag(CardChoice.none)
-                        Text("Email a link to save a card").tag(CardChoice.link)
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                    if cardProblem {
-                        Button("Their saved card didn't load. Try again") { Task { await loadCard() } }
-                    }
-                } header: {
-                    Text("Card on file")
-                } footer: {
-                    switch cardChoice {
-                    case .file: Text("Nothing is charged now. You can charge the 50% fee if they cancel late or don't show up.")
-                    case .link: Text("They're booked either way. Once they save a card, you can charge the 50% fee.")
-                    case .none: Text("You can't charge a fee if they don't show up. You can still email the link later from the booking's menu.")
-                    }
-                }
-                Section {
-                    Toggle("Send confirmation", isOn: cardChoice == .file ? .constant(true) : $tell)
-                        .disabled(cardChoice == .file)
-                } footer: {
-                    Text(cardChoice == .file
-                        ? "This stays on when you use their saved card, because the email has the cancellation policy for this appointment."
-                        : tell
-                        ? "Emails them if you added an email, and your shortcut texts them if you added a phone number."
-                        : "They won't hear about it now. If you added an email, they still get a reminder the day before.")
-                }
+                cardAndConfirmation
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(after == nil ? "Add a booking" : "Book next visit")
