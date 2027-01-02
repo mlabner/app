@@ -46,6 +46,9 @@ struct BookingItem: Identifiable, Decodable {
     let cancelReason: String?
     let needsCard: Bool? // confirmed, but there's no card on file
     let cardAsked: Bool? // they were asked to save one
+    let requested: Bool? // card saved, waiting for you to confirm
+    let allergies: String? // only for a request. After that, it's in their client file
+    let medications: String?
 
     var id: String { uid }
     var services: String { service ?? title }
@@ -53,12 +56,16 @@ struct BookingItem: Identifiable, Decodable {
     enum CodingKeys: String, CodingKey {
         case uid, title, service, clientName, startTime, priceCents, email, absent, pending
         case canceledAt, feeCharged, cancelReason, needsCard, cardAsked
+        case requested, allergies, medications
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         uid = try c.decode(String.self, forKey: .uid)
         pending = try c.decodeIfPresent(Bool.self, forKey: .pending)
+        requested = try c.decodeIfPresent(Bool.self, forKey: .requested)
+        allergies = try c.decodeIfPresent(String.self, forKey: .allergies)
+        medications = try c.decodeIfPresent(String.self, forKey: .medications)
         needsCard = try c.decodeIfPresent(Bool.self, forKey: .needsCard)
         cardAsked = try c.decodeIfPresent(Bool.self, forKey: .cardAsked)
         email = try c.decodeIfPresent(String.self, forKey: .email)
@@ -179,12 +186,13 @@ private extension View {
 private struct SideMenu: View {
     @Binding var tab: AppTab
     let showToday: Bool
+    let requests: Int
     let openSettings: () -> Void
 
     var body: some View {
         VStack(spacing: 8) {
             if showToday { item("Today", "sun.max", .today) }
-            item("Bookings", "calendar", .bookings)
+            item(requests > 0 ? "Bookings (\(requests))" : "Bookings", "calendar", .bookings)
             item("Supplies", "shippingbox", .receipts)
             item("Money", "dollarsign.circle", .money)
             item("Clients", "person.2", .clients)
@@ -486,6 +494,7 @@ struct ContentView: View {
             }
             .toolbar(tabBar, for: .tabBar)
             .tabItem { Label("Bookings", systemImage: "calendar") }
+            .badge(bookings.filter { $0.requested == true }.count)
             .tag(AppTab.bookings)
 
             ReceiptsTab(
@@ -559,7 +568,7 @@ struct ContentView: View {
             if isPad {
                 HStack(spacing: 0) {
                     if hasSideMenu {
-                        SideMenu(tab: $tab, showToday: showToday) { showSettings = true }
+                        SideMenu(tab: $tab, showToday: showToday, requests: bookings.filter { $0.requested == true }.count) { showSettings = true }
                     }
                     tabs
                 }
@@ -1313,6 +1322,8 @@ private struct BookingsTab: View {
     var body: some View {
         NavigationStack {
             ScrollView {
+                RequestsSection(bookings: bookings, onAction: onAction)
+                    .padding(.horizontal, 16)
                 Columns {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -3460,7 +3471,7 @@ private struct TodayTab: View {
                 Section("Today's schedule") {
                     if today.isEmpty { Text(loaded ? "No clients today." : notLoaded) }
                     if unconfirmed > 0 {
-                        Text("\(unconfirmed) more not confirmed, waiting for a card. See Bookings.").font(.caption).foregroundStyle(.brandPink)
+                        Text("\(unconfirmed) more not confirmed yet. See Bookings.").font(.caption).foregroundStyle(.brandPink)
                     }
                     ForEach(today) { item in
                         VStack(alignment: .leading, spacing: 4) {
@@ -4573,7 +4584,7 @@ private struct PastBooking: Decodable, Identifiable {
         switch kind {
         case "no-show": parts.append("No-show")
         case "unfinished": parts.append("Never confirmed")
-        case "canceled": parts.append(canceledBy == "client" ? "They canceled" : canceledBy == "you" ? "You canceled" : "Never confirmed")
+        case "canceled": parts.append(canceledBy == "client" ? "They canceled" : canceledBy == "you" ? "You canceled" : canceledBy == "declined" ? "You didn't confirm it" : "Never confirmed")
         default: break
         }
         if item.feeCharged == true { parts.append("fee charged") }
@@ -4832,6 +4843,66 @@ private struct PastBookingsSheet: View {
     }
 }
 
+// Online bookings waiting for you to say yes or no. Their time is held until you do.
+private struct RequestsSection: View {
+    let bookings: [BookingItem]
+    let onAction: (String, [String: Any]) -> Void
+
+    @State private var declining: BookingItem?
+
+    private var requests: [BookingItem] {
+        bookings.filter { $0.requested == true }.sorted { $0.startTime < $1.startTime }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !requests.isEmpty {
+                Text("Waiting for you to confirm").font(.headline).foregroundStyle(.brandText)
+            }
+            ForEach(requests) { card($0) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .alert("Decline this booking?", isPresented: Binding(get: { declining != nil }, set: { if !$0 { declining = nil } }), presenting: declining) { item in
+            Button("Decline", role: .destructive) { onAction("/admin/bookings/\(item.uid)/cancel", [:]) }
+            Button("Not now", role: .cancel) {}
+        } message: { item in
+            Text("\(item.clientName ?? "They") will get an email that you can't take it. Nothing is charged, and the time opens up again.")
+        }
+    }
+
+    private func card(_ item: BookingItem) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(item.clientName ?? item.title).fontWeight(.semibold).foregroundStyle(.brandText)
+            Text(bookingTime(item)).foregroundStyle(.brandText)
+            Text(item.services).font(.subheadline).foregroundStyle(.brandMuted)
+            answer("Allergies", item.allergies)
+            answer("Medications", item.medications)
+            HStack(spacing: 10) {
+                Button { onAction("/admin/bookings/\(item.uid)/confirm", [:]) } label: {
+                    Text("Confirm").fontWeight(.semibold).foregroundStyle(.brandBg).frame(maxWidth: .infinity).padding(.vertical, 6)
+                }
+                .brandProminentButton()
+                Button { declining = item } label: {
+                    Text("Decline").frame(maxWidth: .infinity).padding(.vertical, 6)
+                }
+                .brandGlassButton()
+            }
+            .padding(.top, 4)
+        }
+        .tint(.brandPink)
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.brandSurface, in: RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.brandPink, lineWidth: 1))
+    }
+
+    @ViewBuilder private func answer(_ label: String, _ text: String?) -> some View {
+        if let text, !text.isEmpty {
+            Text("\(label): \(text)").font(.subheadline).foregroundStyle(.brandMuted)
+        }
+    }
+}
+
 private struct ScheduleSection: View {
     let bookings: [BookingItem]
     let lateCancels: [BookingItem]?
@@ -4950,7 +5021,7 @@ private struct ScheduleSection: View {
                     Text(item.absent == true ? "\(item.services), no-show" : item.services)
                         .font(.caption).foregroundStyle(.brandMuted)
                     if item.pending == true {
-                        Text("Not confirmed, waiting for a card").font(.caption).foregroundStyle(.brandPink)
+                        Text(item.requested == true ? "Waiting for you to confirm" : "Not confirmed, waiting for a card").font(.caption).foregroundStyle(.brandPink)
                     } else if item.needsCard == true {
                         Text(item.cardAsked == true ? "Confirmed, card not saved yet" : "Confirmed, no card on file").font(.caption).foregroundStyle(.brandMuted)
                     }
@@ -4972,7 +5043,7 @@ private struct ScheduleSection: View {
                         if started && item.pending != true { Button("Mark paid") { paying = item } }
                         if !started {
                             if item.pending == true {
-                                Button("Confirm without a card") { onAction(path(item, "confirm"), [:]) }
+                                Button(item.requested == true ? "Confirm" : "Confirm without a card") { onAction(path(item, "confirm"), [:]) }
                             } else {
                                 Button("Text address") { Task { await textAddress(item) } }
                                 if item.needsCard == true {
@@ -4986,12 +5057,12 @@ private struct ScheduleSection: View {
                                     }
                                 }
                             }
-                            Button("Reschedule") { moving = item }
+                            if item.requested != true { Button("Reschedule") { moving = item } }
                         }
                         if noShow {
                             Button("Undo no-show") { onAction(path(item, "absent"), ["email": item.email ?? "", "absent": false]) }
                         }
-                        if !started { Button("Cancel booking", role: .destructive) { cancelling = item } }
+                        if !started { Button(item.requested == true ? "Decline" : "Cancel booking", role: .destructive) { cancelling = item } }
                     } label: {
                         Image(systemName: "ellipsis.circle").font(.title3)
                             .padding()
@@ -5056,11 +5127,11 @@ private struct ScheduleSection: View {
         } message: {
             Text(textProblem)
         }
-        .alert("Cancel this booking?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }), presenting: cancelling) { item in
-            Button("Cancel booking", role: .destructive) { onAction(path(item, "cancel"), [:]) }
+        .alert(cancelling?.requested == true ? "Decline this booking?" : "Cancel this booking?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }), presenting: cancelling) { item in
+            Button(item.requested == true ? "Decline" : "Cancel booking", role: .destructive) { onAction(path(item, "cancel"), [:]) }
             Button("Keep it", role: .cancel) {}
         } message: { item in
-            Text("\(item.clientName ?? item.title). If a late fee applies, charge it first.")
+            Text(item.requested == true ? "\(item.clientName ?? "They") will get an email that you can't take it. Nothing is charged." : "\(item.clientName ?? item.title). If a late fee applies, charge it first.")
         }
         .sheet(item: $moving) { item in
             SlotPickerSheet(item: item, loadSlots: loadSlots) { slot in
@@ -5126,6 +5197,7 @@ private struct CalendarRules: Decodable, Equatable {
     var notice: Int
     var ahead: Int
     var step: Int
+    var approve: Bool?
 }
 
 private struct BlockedTime: Decodable, Identifiable {
@@ -5225,6 +5297,14 @@ private struct CalendarSettings: View {
                     }
                 } header: {
                     Text("Hours")
+                }
+                Section {
+                    Toggle("Confirm bookings myself", isOn: Binding(
+                        get: { state.settings.approve ?? true },
+                        set: { on in Task { await save(["approve": on]) } }
+                    ))
+                } footer: {
+                    Text("When it's on, online bookings wait for you and clients get your address after you confirm. When it's off, saving a card confirms them. Ones you add yourself are always confirmed.")
                 }
                 Section("Booking rules") {
                     rule("Break between clients", "gap", state.settings.gap, [0, 5, 10, 15, 20, 30, 45, 60]) { $0 == 0 ? "None" : "\($0) min" }
