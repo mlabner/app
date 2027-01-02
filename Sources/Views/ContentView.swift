@@ -4761,7 +4761,10 @@ private struct PastBookingsSheet: View {
         return try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8))
     }
 
-    @discardableResult private func load() async -> Bool {
+    private func load() async { _ = await reload() }
+
+    // false when it didn't load
+    private func reload() async -> Bool {
         let asked = "\(kind)|\(search)"
         let reply = await fetch(before: nil)
         // The search may have changed while this loaded.
@@ -4820,7 +4823,7 @@ private struct PastBookingsSheet: View {
             selecting = false
             picked = []
         }
-        let loaded = await load()
+        let loaded = await reload()
         if !failed.isEmpty {
             problem = failed
         } else if !loaded {
