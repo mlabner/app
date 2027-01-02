@@ -4548,6 +4548,287 @@ private struct WaitlistSection: View {
     }
 }
 
+// A booking that's over or canceled
+private struct PastBooking: Decodable, Identifiable {
+    let item: BookingItem
+    let kind: String
+    let canceledBy: String?
+    let paidCents: Int? // nil when payments didn't load
+
+    var id: String { item.uid }
+
+    private enum CodingKeys: String, CodingKey { case kind, canceledBy, paidCents }
+
+    init(from decoder: Decoder) throws {
+        item = try BookingItem(from: decoder)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        canceledBy = try c.decodeIfPresent(String.self, forKey: .canceledBy)
+        paidCents = try c.decodeIfPresent(Int.self, forKey: .paidCents)
+    }
+
+    // "No-show, fee charged, paid $75.00"
+    var status: String {
+        var parts: [String] = []
+        switch kind {
+        case "no-show": parts.append("No-show")
+        case "unfinished": parts.append("Never confirmed")
+        case "canceled": parts.append(canceledBy == "client" ? "They canceled" : canceledBy == "you" ? "You canceled" : "Never confirmed")
+        default: break
+        }
+        if item.feeCharged == true { parts.append("fee charged") }
+        if let paidCents, paidCents > 0 {
+            parts.append("paid \(money(paidCents))")
+        } else if kind == "done", paidCents != nil {
+            parts.append("not marked paid")
+        }
+        let text = parts.joined(separator: ", ")
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+}
+
+// Every booking that's over or canceled: search, filter, fix or delete them.
+private struct PastBookingsSheet: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    private struct Reply: Decodable { let bookings: [PastBooking]; let more: String? }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var bookings: [PastBooking]?
+    @State private var more: String?
+    @State private var search = ""
+    @State private var kind = ""
+    @State private var selecting = false
+    @State private var picked: Set<String> = []
+    @State private var deleting: Set<String> = []
+    @State private var askDelete = false
+    @State private var busy = false
+    @State private var problem = ""
+    @State private var paying: BookingItem?
+    @State private var bookingNext: BookingItem?
+
+    var body: some View {
+        NavigationStack {
+            list
+                .navigationTitle("Past bookings")
+                .navigationBarTitleDisplayMode(.inline)
+                .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Name, service, email or phone")
+                .autocorrectionDisabled()
+                .toolbar { buttons }
+                .task(id: "\(kind)|\(search)") { await searchChanged() }
+                .confirmationDialog(deleteQuestion, isPresented: $askDelete, titleVisibility: .visible) {
+                    Button("Delete", role: .destructive) { Task { await delete() } }
+                    Button("Cancel", role: .cancel) {}
+                }
+        }
+        .tint(.brandPink)
+        .sheet(item: $paying) { item in
+            PaidSheet(booking: item, clientID: nil, priceCents: item.priceCents, api: api) { await load() }
+        }
+        .sheet(item: $bookingNext) { item in
+            NewBookingSheet(api: api, day: Date(), after: item) { _, _ in }
+        }
+    }
+
+    private var list: some View {
+        List(selection: $picked) {
+            Section {
+                Picker("Show", selection: $kind) {
+                    Text("All").tag("")
+                    Text("Done").tag("done")
+                    Text("No-shows").tag("no-show")
+                    Text("Canceled").tag("canceled")
+                }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
+                .selectionDisabled()
+                if !problem.isEmpty { Text(problem).foregroundStyle(.brandPink).selectionDisabled() }
+            }
+            Section { rows } footer: {
+                if kind == "canceled" { Text("Canceled ones are deleted by themselves 60 days after the appointment time.") }
+            }
+        }
+        .environment(\.editMode, .constant(selecting ? .active : .inactive))
+        .scrollContentBackground(.hidden)
+        .background(Color.brandBg.ignoresSafeArea())
+        .scrollDismissesKeyboard(.immediately)
+        .disabled(busy)
+        .refreshable { await Task { await load() }.value }
+    }
+
+    @ViewBuilder private var rows: some View {
+        if let bookings {
+            if bookings.isEmpty {
+                Text(search.isEmpty ? "None yet" : "Nothing found").foregroundStyle(.brandMuted).selectionDisabled()
+            }
+            ForEach(bookings) { row($0) }
+            if more != nil {
+                Button("Show older ones") { Task { await loadMore() } }.selectionDisabled()
+            }
+        } else if problem.isEmpty {
+            Text("Loading...").foregroundStyle(.brandMuted).selectionDisabled()
+        }
+    }
+
+    private func row(_ past: PastBooking) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(past.item.clientName ?? past.item.title).fontWeight(.semibold)
+                Text(past.item.startTime.formatted(.dateTime.weekday().month().day().year().hour().minute()))
+                    .font(.caption).foregroundStyle(.brandMuted)
+                Text(past.item.services).font(.caption).foregroundStyle(.brandMuted)
+                if !past.status.isEmpty { Text(past.status).font(.caption).foregroundStyle(.brandPink) }
+                if let reason = past.item.cancelReason, !reason.isEmpty, past.canceledBy == "client" {
+                    Text("They said: \(reason)").font(.caption).foregroundStyle(.brandMuted)
+                }
+            }
+            Spacer()
+            if !selecting { menu(past) }
+        }
+        .swipeActions {
+            if !selecting { Button("Delete") { ask([past.id]) }.tint(.red) }
+        }
+    }
+
+    private func menu(_ past: PastBooking) -> some View {
+        Menu {
+            if past.kind == "done" || past.kind == "no-show" {
+                Button((past.paidCents ?? 0) > 0 ? "See payment" : "Mark paid") { paying = past.item }
+                Button("Book next visit") { bookingNext = past.item }
+                Button(past.kind == "no-show" ? "Undo no-show" : "Mark as no-show") { Task { await mark(past) } }
+            }
+            Button("Delete", role: .destructive) { ask([past.id]) }
+        } label: {
+            Image(systemName: "ellipsis.circle").font(.title3).padding(.vertical, 8).padding(.leading, 12).contentShape(Rectangle())
+        }
+    }
+
+    @ToolbarContentBuilder private var buttons: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) {
+            if selecting {
+                Button(allPicked ? "Select none" : "Select all") { picked = allPicked ? [] : Set((bookings ?? []).map(\.id)) }
+            } else {
+                Button("Close") { dismiss() }
+            }
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Button(selecting ? "Done" : "Select") {
+                selecting.toggle()
+                picked = []
+            }
+            .disabled(!selecting && (bookings ?? []).isEmpty)
+        }
+        ToolbarItem(placement: .bottomBar) {
+            if selecting {
+                Button(picked.isEmpty ? "Delete" : "Delete \(picked.count)", role: .destructive) { ask(picked) }
+                    .disabled(picked.isEmpty || busy)
+            }
+        }
+    }
+
+    private var allPicked: Bool {
+        guard let bookings, !bookings.isEmpty else { return false }
+        return picked.count == bookings.count
+    }
+
+    private var deleteQuestion: String {
+        let what = deleting.count == 1 ? "this booking" : "these \(deleting.count) bookings"
+        return "Delete \(what) for good? Any card saved only for \(deleting.count == 1 ? "it" : "them") is deleted too. Payments and client files stay, and nobody is emailed."
+    }
+
+    private func ask(_ ids: Set<String>) {
+        deleting = ids
+        askDelete = true
+    }
+
+    // Waits for you to stop typing.
+    private func searchChanged() async {
+        if bookings != nil { try? await Task.sleep(for: .seconds(0.35)) }
+        guard !Task.isCancelled else { return }
+        picked = []
+        await load()
+    }
+
+    private func fetch(before: String?) async -> Reply? {
+        var query = URLComponents()
+        query.queryItems = [URLQueryItem(name: "search", value: search), URLQueryItem(name: "kind", value: kind)]
+        if let before { query.queryItems?.append(URLQueryItem(name: "before", value: before)) }
+        // A plus sign in an address would turn into a space.
+        let text = (query.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+        let result = await api("/admin/bookings/past?\(text)", "GET", nil)
+        guard result.status == 200 else { return nil }
+        return try? JSONDecoder().decode(Reply.self, from: Data(result.body.utf8))
+    }
+
+    @discardableResult private func load() async -> Bool {
+        let asked = "\(kind)|\(search)"
+        let reply = await fetch(before: nil)
+        // The search may have changed while this loaded.
+        guard !Task.isCancelled, asked == "\(kind)|\(search)" else { return false }
+        guard let reply else {
+            problem = "Past bookings didn't load. Pull down to try again."
+            return false
+        }
+        bookings = reply.bookings
+        more = reply.more
+        picked.formIntersection(reply.bookings.map(\.id))
+        problem = ""
+        return true
+    }
+
+    private func loadMore() async {
+        let asked = "\(kind)|\(search)"
+        guard let more, !busy else { return }
+        busy = true
+        defer { busy = false }
+        guard let reply = await fetch(before: more) else {
+            problem = "The older ones didn't load. Try again."
+            return
+        }
+        guard asked == "\(kind)|\(search)" else { return }
+        let shown = Set((bookings ?? []).map(\.id))
+        bookings = (bookings ?? []) + reply.bookings.filter { !shown.contains($0.id) }
+        self.more = reply.more
+        problem = ""
+    }
+
+    private func mark(_ past: PastBooking) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        let result = await api("/admin/bookings/\(past.id)/absent", "POST", ["absent": past.kind != "no-show"])
+        await load()
+        if result.status != 200 { problem = result.status == 0 ? "No answer. Check your connection and try again." : problemText(result.body) }
+    }
+
+    private func delete() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        let all = Array(deleting)
+        var failed = ""
+        for start in stride(from: 0, to: all.count, by: 100) {
+            let batch = Array(all[start..<min(start + 100, all.count)])
+            let result = await api("/admin/bookings/past", "POST", ["uids": batch])
+            guard result.status == 200 else {
+                failed = result.status == 0 ? "No answer, so some may still be here. Check before you try again." : problemText(result.body)
+                break
+            }
+        }
+        if failed.isEmpty {
+            selecting = false
+            picked = []
+        }
+        let loaded = await load()
+        if !failed.isEmpty {
+            problem = failed
+        } else if !loaded {
+            bookings?.removeAll { deleting.contains($0.id) }
+        }
+    }
+}
+
 private struct ScheduleSection: View {
     let bookings: [BookingItem]
     let lateCancels: [BookingItem]?
@@ -4568,6 +4849,7 @@ private struct ScheduleSection: View {
     @State private var moving: BookingItem?
     @State private var cancelling: BookingItem?
     @State private var showTimeOff = false
+    @State private var showPast = false
     @State private var timeOff: [BlockedTime] = []
     @State private var textProblem = ""
 
@@ -4733,6 +5015,8 @@ private struct ScheduleSection: View {
                 .brandGlassButton()
             Button("Block time or days off") { showTimeOff = true }
                 .brandGlassButton()
+            Button("Past bookings") { showPast = true }
+                .brandGlassButton()
 
             ForEach(visibleTimeOff) { entry in
                 Label("\(entry.title): \(entry.label)", systemImage: "moon.zzz").foregroundStyle(.brandPink)
@@ -4796,6 +5080,9 @@ private struct ScheduleSection: View {
         }
         .sheet(item: $paying) { item in
             PaidSheet(booking: item, clientID: nil, priceCents: item.priceCents, api: api) {}
+        }
+        .sheet(isPresented: $showPast, onDismiss: { Task { await refresh() } }) {
+            PastBookingsSheet(api: api)
         }
         .sheet(isPresented: $showTimeOff, onDismiss: { Task { await loadTimeOff() } }) {
             BlockedTimeSheet(api: api)
