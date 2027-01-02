@@ -448,6 +448,12 @@ struct ContentView: View {
     private var hasSideMenu: Bool { isPad && sizeClass == .regular }
     private var tabBar: Visibility { hasSideMenu ? .hidden : .automatic }
 
+    private var requestCount: Int {
+        var count = 0
+        for item in bookings where item.requested == true { count += 1 }
+        return count
+    }
+
     private var tabs: some View {
         TabView(selection: $tab) {
             if showToday {
@@ -494,7 +500,7 @@ struct ContentView: View {
             }
             .toolbar(tabBar, for: .tabBar)
             .tabItem { Label("Bookings", systemImage: "calendar") }
-            .badge(bookings.filter { $0.requested == true }.count)
+            .badge(requestCount)
             .tag(AppTab.bookings)
 
             ReceiptsTab(
@@ -568,7 +574,7 @@ struct ContentView: View {
             if isPad {
                 HStack(spacing: 0) {
                     if hasSideMenu {
-                        SideMenu(tab: $tab, showToday: showToday, requests: bookings.filter { $0.requested == true }.count) { showSettings = true }
+                        SideMenu(tab: $tab, showToday: showToday, requests: requestCount) { showSettings = true }
                     }
                     tabs
                 }
@@ -4584,7 +4590,13 @@ private struct PastBooking: Decodable, Identifiable {
         switch kind {
         case "no-show": parts.append("No-show")
         case "unfinished": parts.append("Never confirmed")
-        case "canceled": parts.append(canceledBy == "client" ? "They canceled" : canceledBy == "you" ? "You canceled" : canceledBy == "declined" ? "You didn't confirm it" : "Never confirmed")
+        case "canceled":
+            switch canceledBy {
+            case "client": parts.append("They canceled")
+            case "you": parts.append("You canceled")
+            case "declined": parts.append("You didn't confirm it")
+            default: parts.append("Never confirmed")
+            }
         default: break
         }
         if item.feeCharged == true { parts.append("fee charged") }
@@ -4866,8 +4878,13 @@ private struct RequestsSection: View {
             Button("Decline", role: .destructive) { onAction("/admin/bookings/\(item.uid)/cancel", [:]) }
             Button("Not now", role: .cancel) {}
         } message: { item in
-            Text("\(item.clientName ?? "They") will get an email that you can't take it. Nothing is charged, and the time opens up again.")
+            Text(note(item))
         }
+    }
+
+    private func note(_ item: BookingItem) -> String {
+        let name: String = item.clientName ?? "They"
+        return name + " will get an email that you can't take it. Nothing is charged, and the time opens up again."
     }
 
     private func card(_ item: BookingItem) -> some View {
@@ -5005,6 +5022,28 @@ private struct ScheduleSection: View {
         await refresh()
     }
 
+    private func waitingNote(_ item: BookingItem) -> String {
+        item.requested == true ? "Waiting for you to confirm" : "Not confirmed, waiting for a card"
+    }
+
+    private func confirmWord(_ item: BookingItem) -> String {
+        item.requested == true ? "Confirm" : "Confirm without a card"
+    }
+
+    private func cancelWord(_ item: BookingItem) -> String {
+        item.requested == true ? "Decline" : "Cancel booking"
+    }
+
+    private var cancelTitle: String {
+        cancelling?.requested == true ? "Decline this booking?" : "Cancel this booking?"
+    }
+
+    private func cancelNote(_ item: BookingItem) -> String {
+        let name: String = item.clientName ?? item.title
+        if item.requested == true { return "\(name) will get an email that you can't take it. Nothing is charged." }
+        return "\(name). If a late fee applies, charge it first."
+    }
+
     private func loadTimeOff() async {
         if let entries = await BlockedTime.load(api) { timeOff = entries }
     }
@@ -5021,7 +5060,7 @@ private struct ScheduleSection: View {
                     Text(item.absent == true ? "\(item.services), no-show" : item.services)
                         .font(.caption).foregroundStyle(.brandMuted)
                     if item.pending == true {
-                        Text(item.requested == true ? "Waiting for you to confirm" : "Not confirmed, waiting for a card").font(.caption).foregroundStyle(.brandPink)
+                        Text(waitingNote(item)).font(.caption).foregroundStyle(.brandPink)
                     } else if item.needsCard == true {
                         Text(item.cardAsked == true ? "Confirmed, card not saved yet" : "Confirmed, no card on file").font(.caption).foregroundStyle(.brandMuted)
                     }
@@ -5043,7 +5082,7 @@ private struct ScheduleSection: View {
                         if started && item.pending != true { Button("Mark paid") { paying = item } }
                         if !started {
                             if item.pending == true {
-                                Button(item.requested == true ? "Confirm" : "Confirm without a card") { onAction(path(item, "confirm"), [:]) }
+                                Button(confirmWord(item)) { onAction(path(item, "confirm"), [:]) }
                             } else {
                                 Button("Text address") { Task { await textAddress(item) } }
                                 if item.needsCard == true {
@@ -5062,7 +5101,7 @@ private struct ScheduleSection: View {
                         if noShow {
                             Button("Undo no-show") { onAction(path(item, "absent"), ["email": item.email ?? "", "absent": false]) }
                         }
-                        if !started { Button(item.requested == true ? "Decline" : "Cancel booking", role: .destructive) { cancelling = item } }
+                        if !started { Button(cancelWord(item), role: .destructive) { cancelling = item } }
                     } label: {
                         Image(systemName: "ellipsis.circle").font(.title3)
                             .padding()
@@ -5127,11 +5166,11 @@ private struct ScheduleSection: View {
         } message: {
             Text(textProblem)
         }
-        .alert(cancelling?.requested == true ? "Decline this booking?" : "Cancel this booking?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }), presenting: cancelling) { item in
-            Button(item.requested == true ? "Decline" : "Cancel booking", role: .destructive) { onAction(path(item, "cancel"), [:]) }
+        .alert(cancelTitle, isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }), presenting: cancelling) { item in
+            Button(cancelWord(item), role: .destructive) { onAction(path(item, "cancel"), [:]) }
             Button("Keep it", role: .cancel) {}
         } message: { item in
-            Text(item.requested == true ? "\(item.clientName ?? "They") will get an email that you can't take it. Nothing is charged." : "\(item.clientName ?? item.title). If a late fee applies, charge it first.")
+            Text(cancelNote(item))
         }
         .sheet(item: $moving) { item in
             SlotPickerSheet(item: item, loadSlots: loadSlots) { slot in
@@ -5298,14 +5337,7 @@ private struct CalendarSettings: View {
                 } header: {
                     Text("Hours")
                 }
-                Section {
-                    Toggle("Confirm bookings myself", isOn: Binding(
-                        get: { state.settings.approve ?? true },
-                        set: { on in Task { await save(["approve": on]) } }
-                    ))
-                } footer: {
-                    Text("When it's on, online bookings wait for you and clients get your address after you confirm. When it's off, saving a card confirms them. Ones you add yourself are always confirmed.")
-                }
+                approveSection(state.settings.approve ?? true)
                 Section("Booking rules") {
                     rule("Break between clients", "gap", state.settings.gap, [0, 5, 10, 15, 20, 30, 45, 60]) { $0 == 0 ? "None" : "\($0) min" }
                     rule("Book at least", "notice", state.settings.notice, [0, 2, 4, 6, 12, 24, 48, 72]) { $0 == 0 ? "Any time before" : "\($0) hours before" }
@@ -5348,6 +5380,18 @@ private struct CalendarSettings: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await load() }
         .task { await load() }
+    }
+
+    private func approveSection(_ on: Bool) -> some View {
+        Section {
+            Toggle("Confirm bookings myself", isOn: Binding(get: { on }, set: { wanted in setApprove(wanted) }))
+        } footer: {
+            Text("When it's on, online bookings wait for you and clients get your address after you confirm. When it's off, saving a card confirms them. Ones you add yourself are always confirmed.")
+        }
+    }
+
+    private func setApprove(_ on: Bool) {
+        Task { await save(["approve": on]) }
     }
 
     private func rule(_ title: String, _ key: String, _ value: Int, _ choices: [Int], _ text: @escaping (Int) -> String) -> some View {
