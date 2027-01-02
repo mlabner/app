@@ -10,6 +10,7 @@ concurrency:
 
 permissions:
   contents: write
+  id-token: write # proves to the website that a signed app came from here
 
 jobs:
   build:
@@ -79,3 +80,14 @@ jobs:
             --title "Version $VERSION" \
             --notes "Download EstheticsAdmin.ipa below." \
             --latest
+
+      # Signs a copy for the iPhone and sends it to the private install page. Skipped until the
+      # certificate is in the repo's secrets. Nothing here prints the link or anything from the
+      # certificate, because these logs are public. If it fails, the release above is still there.
+      - name: Sign for the install link
+        continue-on-error: true
+        env:
+          SIGN_CERT: ${{ secrets.SIGN_CERT }}
+          SIGN_PROFILE: ${{ secrets.SIGN_PROFILE }}
+          SIGN_PASSWORD: ${{ secrets.SIGN_PASSWORD }}
+        run: bash scripts/sign.sh

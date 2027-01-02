@@ -7173,6 +7173,54 @@ private struct TrafficView: View {
     }
 }
 
+// This version, and a button for a newer one. The iPad isn't on the certificate's list, so only an iPhone can install it.
+private struct VersionRow: View {
+    let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
+
+    private struct Build: Decodable { let version: String?; let install: String? }
+
+    @State private var build: Build?
+    @State private var failed = false
+
+    private var current: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+    }
+
+    private var update: (version: String, link: URL)? {
+        guard !isPad, let build, let version = build.version, let link = build.install.flatMap({ URL(string: $0) }),
+              version.compare(current, options: .numeric) == .orderedDescending else { return nil }
+        return (version, link)
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let update {
+                Button { Task { failed = !(await UIApplication.shared.open(update.link)) } } label: {
+                    Text("Update to \(update.version)")
+                        .fontWeight(.semibold)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered)
+                .tint(.brandPink)
+                Text(failed ? "The update didn't open. Use the install link instead." : "Tap Install when your iPhone asks, then go to your Home Screen to see it finish.")
+                    .foregroundStyle(failed ? .brandPink : .brandMuted)
+                    .multilineTextAlignment(.center)
+            }
+            Text("Version \(current)").foregroundStyle(.brandMuted)
+        }
+        .font(.footnote)
+        .frame(maxWidth: .infinity)
+        .task { await check() }
+        .reloadOnReturn { await check() }
+    }
+
+    private func check() async {
+        let reply = await api("/admin/app-build", "GET", nil)
+        if let latest = try? JSONDecoder().decode(Build.self, from: Data(reply.body.utf8)), reply.status == 200 { build = latest }
+    }
+}
+
 private struct OpsTab: View {
     let api: @MainActor (String, String, [String: Any]?) async -> (status: Int, body: String)
     @Binding var workerBaseURL: String
@@ -7329,10 +7377,7 @@ private struct OpsTab: View {
                             .stroke(Color.brandBorder, lineWidth: 1)
                     )
 
-                    Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown")")
-                        .font(.footnote)
-                        .foregroundStyle(.brandMuted)
-                        .frame(maxWidth: .infinity)
+                    VersionRow(api: api)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
